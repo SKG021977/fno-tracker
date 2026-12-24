@@ -103,19 +103,16 @@ def fetch_google_news(query: str, max_items: int = 8):
 
 
 def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None):
-    # Filter only Stock Futures (STF)
     if "FinInstrmTp" in fo_df.columns:
         fut = fo_df[fo_df["FinInstrmTp"].astype(str).str.strip() == "STF"].copy()
     else:
         return pd.DataFrame()
 
-    # Standardize numeric columns
     num_cols = ["ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal"]
     for c in num_cols:
         if c in fut.columns:
             fut[c] = pd.to_numeric(fut[c], errors="coerce").fillna(0)
 
-    # Use nearest expiry for price % change, sum OI across all expiries for true institutional positioning
     fut["XpryDt"] = pd.to_datetime(fut["XpryDt"], errors="coerce")
     fut = fut.sort_values(["TckrSymb", "XpryDt"])
 
@@ -140,7 +137,6 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 
     merged = near_fut.merge(oi_agg, on="TckrSymb", how="inner")
 
-    # Classify buildup
     def classify(row):
         p, oi = row["Price_Chg_%"], row["OI_Chg_%"]
         if pd.isna(p) or pd.isna(oi):
@@ -157,7 +153,6 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 
     merged["Buildup"] = merged.apply(classify, axis=1)
 
-    # Merge Cash Delivery %
     if cash_df is not None and "SYMBOL" in cash_df.columns and "SERIES" in cash_df.columns:
         eq = cash_df[cash_df["SERIES"] == "EQ"].copy()
         eq["DELIV_PER"] = pd.to_numeric(eq.get("DELIV_PER", 0), errors="coerce").fillna(0)
@@ -210,6 +205,7 @@ with st.sidebar:
         ["Long Buildup", "Short Buildup", "Short Covering", "Long Unwinding"],
         default=["Long Buildup", "Short Buildup", "Short Covering", "Long Unwinding"],
     )
+    high_delivery_only = st.toggle("🔥 High Delivery Only (> 50%)", value=False)
     min_delivery = st.slider("Min Cash Delivery %", 0, 90, 0, step=5)
     min_oi_chg = st.slider("Min Abs OI Change %", 0.0, 20.0, 0.0, step=0.5)
 
@@ -230,9 +226,12 @@ with tab_scanner:
         )
     else:
         df = process_institutional_data(fo_raw, cash_raw)
+
+        # Apply sidebar filters
+        effective_min_deliv = max(min_delivery, 50) if high_delivery_only else min_delivery
         filtered = df[
             df["Buildup"].isin(buildup_filter)
-            & (df["DELIV_PER"] >= min_delivery)
+            & (df["DELIV_PER"] >= effective_min_deliv)
             & (df["OI_Chg_%"].abs() >= min_oi_chg)
         ]
 
@@ -242,7 +241,16 @@ with tab_scanner:
         c3.metric("Short Covering", int((df["Buildup"] == "Short Covering").sum()))
         c4.metric("Long Unwinding", int((df["Buildup"] == "Long Unwinding").sum()))
 
-        st.subheader("All Filtered F&O Stocks")
+        # Stock Search Bar
+        search_text = st.text_input(
+            "🔎 Search Stock Symbol (e.g., RELIANCE, HDFC, TATASTEEL, BEL)",
+            value="",
+        ).strip().upper()
+
+        if search_text:
+            filtered = filtered[filtered["Symbol"].str.contains(search_text, case=False, na=False)]
+
+        st.subheader(f"Filtered F&O Stocks ({len(filtered)} stocks found)")
         st.dataframe(filtered, use_container_width=True, height=420)
 
         csv_data = filtered.to_csv(index=False).encode("utf-8")
