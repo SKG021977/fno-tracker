@@ -85,6 +85,20 @@ def load_participant_oi(date_obj: datetime):
     return df
 
 
+def find_latest_available_data(start_date: datetime, max_lookback: int = 7):
+    """Steps backward up to max_lookback days to find the latest published NSE Bhavcopy."""
+    for i in range(max_lookback + 1):
+        candidate = start_date - timedelta(days=i)
+        if candidate.weekday() >= 5:  # Skip Saturday/Sunday
+            continue
+        fo_raw = load_fo_bhavcopy(candidate)
+        if fo_raw is not None:
+            cash_raw = load_sec_bhavdata(candidate)
+            part_oi = load_participant_oi(candidate)
+            return candidate, fo_raw, cash_raw, part_oi
+    return start_date, None, None, None
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_google_news(query: str, max_items: int = 8):
     encoded = quote(f"{query} NSE stock India")
@@ -140,16 +154,27 @@ def get_live_status(ltp, entry, sl, t1, side: str) -> str:
         return "⏳ Waiting Below Entry"
 
 
+def get_alignment_tag(live_pct, side: str) -> str:
+    if live_pct is None:
+        return "-"
+    if side == "BUY":
+        return "✅ Aligned (Bullish)" if live_pct > 0 else "⚠️ Diverging (Red)"
+    else:
+        return "✅ Aligned (Bearish)" if live_pct < 0 else "⚠️ Diverging (Green)"
+
+
 def enrich_with_live(plan_df: pd.DataFrame, side: str) -> pd.DataFrame:
     out = plan_df.copy()
-    ltps, pcts, statuses = [], [], []
+    ltps, pcts, statuses, aligns = [], [], [], []
     for _, row in out.iterrows():
         ltp, pct = fetch_live_quote(f"{row['Symbol']}.NS")
         ltps.append(ltp)
         pcts.append(pct)
         statuses.append(get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side))
+        aligns.append(get_alignment_tag(pct, side))
     out["Live_LTP"] = ltps
     out["Live_Chg_%"] = pcts
+    out["Live_Alignment"] = aligns
     out["Live_Status"] = statuses
     return out
 
@@ -285,8 +310,8 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 # ---------------- UI ----------------
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
-    "Tracks stock-level institutional footprints (Futures OI Buildup + Cash Delivery %), "
-    "Top 3 Buy/Sell 3-Leg GTT Trade Plans with automatic live market check, FII/DII/Pro OI, and News."
+    "Automatically uses the latest available NSE EOD Bhavcopy + Cash Delivery data "
+    "and checks live market direction (Bullish / Bearish) before prioritizing 3-Leg GTT Trade Plans."
 )
 
 with st.sidebar:
@@ -295,15 +320,13 @@ with st.sidebar:
     if default_date.weekday() >= 5:
         default_date -= timedelta(days=default_date.weekday() - 4)
     selected_date = st.date_input("Select Trading Date (EOD)", value=default_date)
-    st.info(
-        "Tip: NSE typically publishes EOD Bhavcopy files after 6:00 PM IST on trading days. "
-        "If today's file isn't live yet, select the previous trading day."
-    )
+    auto_fallback = st.toggle("🗓️ Auto-Use Last Trading Day on Holidays", value=True)
     check_live = st.toggle("📡 Auto-Check Live Market (Yahoo Finance)", value=True)
     if st.button("🔄 Refresh Live Prices Now"):
         fetch_live_quote.clear()
         st.rerun()
 
+    st.divider()
     buildup_filter = st.multiselect(
         "Filter by Buildup",
         ["Long Buildup", "Short Buildup", "Short Covering", "Long Unwinding"],
@@ -314,13 +337,24 @@ with st.sidebar:
     min_oi_chg = st.slider("Min Abs OI Change %", 0.0, 20.0, 0.0, step=0.5)
 
 with st.spinner("Fetching NSE EOD files..."):
-    fo_raw = load_fo_bhavcopy(datetime.combine(selected_date, datetime.min.time()))
-    cash_raw = load_sec_bhavdata(datetime.combine(selected_date, datetime.min.time()))
-    part_oi = load_participant_oi(datetime.combine(selected_date, datetime.min.time()))
+    req_dt = datetime.combine(selected_date, datetime.min.time())
+    if auto_fallback:
+        effective_date, fo_raw, cash_raw, part_oi = find_latest_available_data(req_dt, max_lookback=7)
+    else:
+        effective_date = req_dt
+        fo_raw = load_fo_bhavcopy(req_dt)
+        cash_raw = load_sec_bhavdata(req_dt)
+        part_oi = load_participant_oi(req_dt)
+
+if fo_raw is not None and effective_date.date() != selected_date:
+    st.info(
+        f"No data for **{selected_date.strftime('%d-%b-%Y')}** (holiday/weekend/not yet published). "
+        f"Automatically loaded the latest available trading day: **{effective_date.strftime('%d-%b-%Y')}**."
+    )
 
 tab_plans, tab_scanner, tab_fii, tab_news = st.tabs(
     [
-        "🎯 Top 3 Trade Plans (3-Leg GTT)",
+        "🎯 Smart Trade Plans (EOD + Live)",
         "🔍 F&O Stock Scanner",
         "🏦 FII / DII / Pro OI",
         "📰 Live Stock & Market News",
@@ -332,25 +366,24 @@ if fo_raw is not None:
     df_full = process_institutional_data(fo_raw, cash_raw)
 
 with tab_plans:
-    st.subheader("Top 3 Buy & Top 3 Sell — Auto 3-Leg GTT + Live Check")
+    st.subheader(f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Check")
 
-    # Live Nifty 50 Mood Banner
+    market_mode = "SIDEWAYS"
     if check_live:
         nifty_ltp, nifty_pct = fetch_live_quote("^NSEI")
         if nifty_ltp is not None:
-            bias = "🟢 Bullish Bias — Check Buy & Sell" if nifty_pct >= 0.25 else (
-                "🔴 Bearish Bias — Focus on Sell Setups" if nifty_pct <= -0.25 else "🟡 Sideways / Cautious"
-            )
-            st.metric("Nifty 50 (Live / Latest Close)", f"{nifty_ltp:,.2f}", f"{nifty_pct:+.2f}%")
-            st.caption(f"Market Mood: **{bias}** (Yahoo Finance feed refreshes every ~2 min; may lag live broker quotes slightly).")
-        else:
-            st.caption("Could not fetch live Nifty 50 quote right now.")
+            if nifty_pct >= 0.25:
+                market_mode = "BULLISH"
+                st.success(f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Prioritizing **Buy / Call** Setups")
+            elif nifty_pct <= -0.25:
+                market_mode = "BEARISH"
+                st.error(f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Prioritizing **Sell / Put** Setups")
+            else:
+                market_mode = "SIDEWAYS"
+                st.warning(f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Trade Breakouts Only")
 
     if df_full.empty:
-        st.warning(
-            f"No F&O Bhavcopy available for **{selected_date.strftime('%d-%b-%Y')}**. "
-            "Select the previous trading day in the sidebar."
-        )
+        st.warning("No F&O Bhavcopy found in the last 7 days.")
     else:
         clean = df_full[
             (df_full["Price_Chg_%"].abs() <= 15)
@@ -370,7 +403,7 @@ with tab_plans:
         top_buy = pick_top_3("Long Buildup")
 
         if check_live:
-            with st.spinner("Checking live prices for Top 3 Sell & Top 3 Buy..."):
+            with st.spinner("Checking live prices & alignment for Top 3 Sell & Top 3 Buy..."):
                 top_sell = enrich_with_live(top_sell, "SELL")
                 top_buy = enrich_with_live(top_buy, "BUY")
 
@@ -386,13 +419,28 @@ with tab_plans:
             "Suggested_Option",
         ]
         if check_live:
-            plan_cols = ["Symbol", "Live_LTP", "Live_Chg_%", "Live_Status"] + plan_cols[1:]
+            plan_cols = ["Symbol", "Live_LTP", "Live_Chg_%", "Live_Alignment", "Live_Status"] + plan_cols[1:]
 
-        st.markdown("### 🔻 Top 3 Sell Setups (Put Options / Short)")
-        st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
+        def show_buy_block(is_primary: bool):
+            label = "### 🔺 Top 3 Buy Setups (PRIMARY FOCUS — Call / Long)" if is_primary else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
+            st.markdown(label)
+            st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
 
-        st.markdown("### 🔺 Top 3 Buy Setups (Call Options / Long)")
-        st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
+        def show_sell_block(is_primary: bool):
+            label = "### 🔻 Top 3 Sell Setups (PRIMARY FOCUS — Put / Short)" if is_primary else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
+            st.markdown(label)
+            st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
+
+        # Dynamically put the matching direction on top
+        if market_mode == "BEARISH":
+            show_sell_block(is_primary=True)
+            show_buy_block(is_primary=False)
+        elif market_mode == "BULLISH":
+            show_buy_block(is_primary=True)
+            show_sell_block(is_primary=False)
+        else:
+            show_sell_block(is_primary=False)
+            show_buy_block(is_primary=False)
 
         st.info(
             "Verify exact live option premiums and bid-ask spreads in Upstox before placing your 3-leg GTT orders."
@@ -400,10 +448,7 @@ with tab_plans:
 
 with tab_scanner:
     if df_full.empty:
-        st.warning(
-            f"No F&O Bhavcopy available for **{selected_date.strftime('%d-%b-%Y')}** "
-            "(weekend, holiday, or NSE hasn't uploaded it yet). Try an earlier trading day."
-        )
+        st.warning("No F&O Bhavcopy available.")
     else:
         effective_min_deliv = max(min_delivery, 50) if high_delivery_only else min_delivery
         filtered = df_full[
@@ -433,7 +478,7 @@ with tab_scanner:
         st.download_button(
             "⬇️ Download Filtered CSV",
             csv_data,
-            file_name=f"fno_institutional_{selected_date.strftime('%Y%m%d')}.csv",
+            file_name=f"fno_institutional_{effective_date.strftime('%Y%m%d')}.csv",
             mime="text/csv",
         )
 
@@ -459,7 +504,7 @@ with tab_scanner:
             st.plotly_chart(fig, use_container_width=True)
 
 with tab_fii:
-    st.subheader("Aggregate Participant-Wise Open Interest (EOD)")
+    st.subheader(f"Aggregate Participant-Wise Open Interest ({effective_date.strftime('%d-%b-%Y')})")
     if part_oi is None:
         st.info("Participant OI CSV not available for this date.")
     else:
