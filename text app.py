@@ -8,6 +8,7 @@ import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+import yfinance as yf
 
 st.set_page_config(
     page_title="NSE F&O Institutional & News Tracker",
@@ -100,6 +101,57 @@ def fetch_google_news(query: str, max_items: int = 8):
             }
         )
     return articles
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_live_quote(ticker: str):
+    """Fetches latest price and % change from Yahoo Finance (cached 2 min)."""
+    try:
+        t = yf.Ticker(ticker)
+        hist = t.history(period="5d", interval="1d")
+        if hist.empty:
+            return None, None
+        ltp = float(hist["Close"].iloc[-1])
+        prev = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else ltp
+        pct = round(((ltp - prev) / prev) * 100, 2) if prev else 0.0
+        return round(ltp, 2), pct
+    except Exception:
+        return None, None
+
+
+def get_live_status(ltp, entry, sl, t1, side: str) -> str:
+    if ltp is None:
+        return "Unavailable"
+    if side == "BUY":
+        if ltp >= t1:
+            return "🎯 Target 1 Hit"
+        if ltp <= sl:
+            return "🛑 Stop-Loss Hit"
+        if ltp >= entry:
+            return "🟢 Triggered (Buy Zone)"
+        return "⏳ Waiting Above Entry"
+    else:
+        if ltp <= t1:
+            return "🎯 Target 1 Hit"
+        if ltp >= sl:
+            return "🛑 Stop-Loss Hit"
+        if ltp <= entry:
+            return "🔴 Triggered (Sell Zone)"
+        return "⏳ Waiting Below Entry"
+
+
+def enrich_with_live(plan_df: pd.DataFrame, side: str) -> pd.DataFrame:
+    out = plan_df.copy()
+    ltps, pcts, statuses = [], [], []
+    for _, row in out.iterrows():
+        ltp, pct = fetch_live_quote(f"{row['Symbol']}.NS")
+        ltps.append(ltp)
+        pcts.append(pct)
+        statuses.append(get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side))
+    out["Live_LTP"] = ltps
+    out["Live_Chg_%"] = pcts
+    out["Live_Status"] = statuses
+    return out
 
 
 def suggest_strike(price: float) -> float:
@@ -207,7 +259,6 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
     merged["DELIV_PER"] = merged["DELIV_PER"].fillna(0).round(2)
     merged = merged.rename(columns={"TckrSymb": "Symbol", "ClsPric": "Fut_Close"})
 
-    # Add automatic Entry, Stop-Loss, Target 1, Target 2, and Option Strike
     merged[["Entry_Trigger", "Stop_Loss", "Target_1", "Target_2", "Suggested_Option"]] = merged.apply(
         add_trade_levels, axis=1
     )
@@ -235,7 +286,7 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Tracks stock-level institutional footprints (Futures OI Buildup + Cash Delivery %), "
-    "Top 3 Buy/Sell 3-Leg GTT Trade Plans, Aggregate FII/DII/Pro OI, and live Google News RSS."
+    "Top 3 Buy/Sell 3-Leg GTT Trade Plans with automatic live market check, FII/DII/Pro OI, and News."
 )
 
 with st.sidebar:
@@ -248,6 +299,11 @@ with st.sidebar:
         "Tip: NSE typically publishes EOD Bhavcopy files after 6:00 PM IST on trading days. "
         "If today's file isn't live yet, select the previous trading day."
     )
+    check_live = st.toggle("📡 Auto-Check Live Market (Yahoo Finance)", value=True)
+    if st.button("🔄 Refresh Live Prices Now"):
+        fetch_live_quote.clear()
+        st.rerun()
+
     buildup_filter = st.multiselect(
         "Filter by Buildup",
         ["Long Buildup", "Short Buildup", "Short Covering", "Long Unwinding"],
@@ -276,19 +332,31 @@ if fo_raw is not None:
     df_full = process_institutional_data(fo_raw, cash_raw)
 
 with tab_plans:
-    st.subheader("Top 3 Buy & Top 3 Sell — Auto 3-Leg GTT Summary")
-    st.caption(
-        "Levels are auto-calculated from EOD Futures Close using a ~1:2 risk-reward framework "
-        "(Entry ±0.3%, Stop-Loss ±1.5%, Target 1 ±3.0%, Target 2 ±4.8%). Always confirm with live market breadth after 9:30 AM IST."
-    )
+    st.subheader("Top 3 Buy & Top 3 Sell — Auto 3-Leg GTT + Live Check")
+
+    # Live Nifty 50 Mood Banner
+    if check_live:
+        nifty_ltp, nifty_pct = fetch_live_quote("^NSEI")
+        if nifty_ltp is not None:
+            bias = "🟢 Bullish Bias — Check Buy & Sell" if nifty_pct >= 0.25 else (
+                "🔴 Bearish Bias — Focus on Sell Setups" if nifty_pct <= -0.25 else "🟡 Sideways / Cautious"
+            )
+            st.metric("Nifty 50 (Live / Latest Close)", f"{nifty_ltp:,.2f}", f"{nifty_pct:+.2f}%")
+            st.caption(f"Market Mood: **{bias}** (Yahoo Finance feed refreshes every ~2 min; may lag live broker quotes slightly).")
+        else:
+            st.caption("Could not fetch live Nifty 50 quote right now.")
+
     if df_full.empty:
         st.warning(
             f"No F&O Bhavcopy available for **{selected_date.strftime('%d-%b-%Y')}**. "
             "Select the previous trading day in the sidebar."
         )
     else:
-        # Exclude extreme corporate-action / bad-print outliers
-        clean = df_full[(df_full["Price_Chg_%"].abs() <= 15) & (df_full["OI_Chg_%"] <= 100) & (df_full["Turnover_Cr"] >= 500)].copy()
+        clean = df_full[
+            (df_full["Price_Chg_%"].abs() <= 15)
+            & (df_full["OI_Chg_%"] <= 100)
+            & (df_full["Turnover_Cr"] >= 500)
+        ].copy()
 
         def pick_top_3(buildup_type: str):
             sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 50) & (clean["OI_Chg_%"] >= 2.0)]
@@ -301,6 +369,11 @@ with tab_plans:
         top_sell = pick_top_3("Short Buildup")
         top_buy = pick_top_3("Long Buildup")
 
+        if check_live:
+            with st.spinner("Checking live prices for Top 3 Sell & Top 3 Buy..."):
+                top_sell = enrich_with_live(top_sell, "SELL")
+                top_buy = enrich_with_live(top_buy, "BUY")
+
         plan_cols = [
             "Symbol",
             "Fut_Close",
@@ -312,6 +385,8 @@ with tab_plans:
             "Target_2",
             "Suggested_Option",
         ]
+        if check_live:
+            plan_cols = ["Symbol", "Live_LTP", "Live_Chg_%", "Live_Status"] + plan_cols[1:]
 
         st.markdown("### 🔻 Top 3 Sell Setups (Put Options / Short)")
         st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
@@ -320,8 +395,7 @@ with tab_plans:
         st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
 
         st.info(
-            "Option GTT Tip: Prefer the next-month expiry during expiry week to avoid theta decay. "
-            "For option premiums, set Leg 2 SL ~25–30% below premium and Leg 3 Target ~50–60% above."
+            "Verify exact live option premiums and bid-ask spreads in Upstox before placing your 3-leg GTT orders."
         )
 
 with tab_scanner:
