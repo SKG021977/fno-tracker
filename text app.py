@@ -85,11 +85,29 @@ def load_participant_oi(date_obj: datetime):
     return df
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_ban_list():
+    """Fetches NSE's official securities-in-ban list (fo_secban.csv)."""
+    url = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
+    content = fetch_url(url)
+    if not content:
+        return set()
+    lines = content.decode("utf-8", errors="ignore").splitlines()
+    banned = set()
+    for line in lines[1:]:
+        parts = line.strip().split(",")
+        if len(parts) >= 2:
+            symbol = parts[1].strip().upper()
+            if symbol:
+                banned.add(symbol)
+    return banned
+
+
 def find_latest_available_data(start_date: datetime, max_lookback: int = 7):
     """Steps backward up to max_lookback days to find the latest published NSE Bhavcopy."""
     for i in range(max_lookback + 1):
         candidate = start_date - timedelta(days=i)
-        if candidate.weekday() >= 5:  # Skip Saturday/Sunday
+        if candidate.weekday() >= 5:
             continue
         fo_raw = load_fo_bhavcopy(candidate)
         if fo_raw is not None:
@@ -135,7 +153,7 @@ def fetch_live_quote(ticker: str):
 
 def get_live_status(ltp, entry, sl, t1, side: str) -> str:
     if ltp is None:
-        return "Unavailable"
+        return "⏳ Quote Missing"
     if side == "BUY":
         if ltp >= t1:
             return "🎯 Target 1 Hit"
@@ -156,7 +174,7 @@ def get_live_status(ltp, entry, sl, t1, side: str) -> str:
 
 def get_alignment_tag(live_pct, side: str) -> str:
     if live_pct is None:
-        return "-"
+        return "⏳ Quote Missing"
     if side == "BUY":
         return "✅ Aligned (Bullish)" if live_pct > 0 else "⚠️ Diverging (Red)"
     else:
@@ -170,7 +188,9 @@ def enrich_with_live(plan_df: pd.DataFrame, side: str) -> pd.DataFrame:
         ltp, pct = fetch_live_quote(f"{row['Symbol']}.NS")
         ltps.append(ltp)
         pcts.append(pct)
-        statuses.append(get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side))
+        statuses.append(
+            get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side)
+        )
         aligns.append(get_alignment_tag(pct, side))
     out["Live_LTP"] = ltps
     out["Live_Chg_%"] = pcts
@@ -223,7 +243,14 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
     else:
         return pd.DataFrame()
 
-    num_cols = ["ClsPric", "PrvsClsgPric", "OpnIntrst", "ChngInOpnIntrst", "TtlTradgVol", "TtlTrfVal"]
+    num_cols = [
+        "ClsPric",
+        "PrvsClsgPric",
+        "OpnIntrst",
+        "ChngInOpnIntrst",
+        "TtlTradgVol",
+        "TtlTrfVal",
+    ]
     for c in num_cols:
         if c in fut.columns:
             fut[c] = pd.to_numeric(fut[c], errors="coerce").fillna(0)
@@ -310,8 +337,9 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 # ---------------- UI ----------------
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
-    "Automatically uses the latest available NSE EOD Bhavcopy + Cash Delivery data "
-    "and checks live market direction (Bullish / Bearish) before prioritizing 3-Leg GTT Trade Plans."
+    "Automatically uses the latest available NSE EOD Bhavcopy + Cash Delivery data, "
+    "excludes F&O ban stocks, and checks live market direction (Bullish / Bearish) "
+    "before prioritizing 3-Leg GTT Trade Plans."
 )
 
 with st.sidebar:
@@ -336,7 +364,7 @@ with st.sidebar:
     min_delivery = st.slider("Min Cash Delivery %", 0, 90, 0, step=5)
     min_oi_chg = st.slider("Min Abs OI Change %", 0.0, 20.0, 0.0, step=0.5)
 
-with st.spinner("Fetching NSE EOD files..."):
+with st.spinner("Fetching NSE EOD files & F&O Ban list..."):
     req_dt = datetime.combine(selected_date, datetime.min.time())
     if auto_fallback:
         effective_date, fo_raw, cash_raw, part_oi = find_latest_available_data(req_dt, max_lookback=7)
@@ -345,6 +373,7 @@ with st.spinner("Fetching NSE EOD files..."):
         fo_raw = load_fo_bhavcopy(req_dt)
         cash_raw = load_sec_bhavdata(req_dt)
         part_oi = load_participant_oi(req_dt)
+    ban_symbols = load_ban_list()
 
 if fo_raw is not None and effective_date.date() != selected_date:
     st.info(
@@ -366,7 +395,12 @@ if fo_raw is not None:
     df_full = process_institutional_data(fo_raw, cash_raw)
 
 with tab_plans:
-    st.subheader(f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Check")
+    st.subheader(
+        f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Check"
+    )
+
+    if ban_symbols:
+        st.caption(f"🚫 Auto-excluded from F&O Ban List: {', '.join(sorted(ban_symbols))}")
 
     market_mode = "SIDEWAYS"
     if check_live:
@@ -374,13 +408,22 @@ with tab_plans:
         if nifty_ltp is not None:
             if nifty_pct >= 0.25:
                 market_mode = "BULLISH"
-                st.success(f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Prioritizing **Buy / Call** Setups")
+                st.success(
+                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    "Prioritizing **Buy / Call** Setups"
+                )
             elif nifty_pct <= -0.25:
                 market_mode = "BEARISH"
-                st.error(f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Prioritizing **Sell / Put** Setups")
+                st.error(
+                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    "Prioritizing **Sell / Put** Setups"
+                )
             else:
                 market_mode = "SIDEWAYS"
-                st.warning(f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | Trade Breakouts Only")
+                st.warning(
+                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    "Trade Breakouts Only"
+                )
 
     if df_full.empty:
         st.warning("No F&O Bhavcopy found in the last 7 days.")
@@ -389,10 +432,15 @@ with tab_plans:
             (df_full["Price_Chg_%"].abs() <= 15)
             & (df_full["OI_Chg_%"] <= 100)
             & (df_full["Turnover_Cr"] >= 500)
+            & (~df_full["Symbol"].isin(ban_symbols))
         ].copy()
 
         def pick_top_3(buildup_type: str):
-            sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 50) & (clean["OI_Chg_%"] >= 2.0)]
+            sub = clean[
+                (clean["Buildup"] == buildup_type)
+                & (clean["DELIV_PER"] >= 50)
+                & (clean["OI_Chg_%"] >= 2.0)
+            ]
             if len(sub) < 3:
                 sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 45)]
             if len(sub) < 3:
@@ -419,19 +467,32 @@ with tab_plans:
             "Suggested_Option",
         ]
         if check_live:
-            plan_cols = ["Symbol", "Live_LTP", "Live_Chg_%", "Live_Alignment", "Live_Status"] + plan_cols[1:]
+            plan_cols = [
+                "Symbol",
+                "Live_LTP",
+                "Live_Chg_%",
+                "Live_Alignment",
+                "Live_Status",
+            ] + plan_cols[1:]
 
         def show_buy_block(is_primary: bool):
-            label = "### 🔺 Top 3 Buy Setups (PRIMARY FOCUS — Call / Long)" if is_primary else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
+            label = (
+                "### 🔺 Top 3 Buy Setups (PRIMARY FOCUS — Call / Long)"
+                if is_primary
+                else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
+            )
             st.markdown(label)
             st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
 
         def show_sell_block(is_primary: bool):
-            label = "### 🔻 Top 3 Sell Setups (PRIMARY FOCUS — Put / Short)" if is_primary else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
+            label = (
+                "### 🔻 Top 3 Sell Setups (PRIMARY FOCUS — Put / Short)"
+                if is_primary
+                else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
+            )
             st.markdown(label)
             st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
 
-        # Dynamically put the matching direction on top
         if market_mode == "BEARISH":
             show_sell_block(is_primary=True)
             show_buy_block(is_primary=False)
@@ -515,12 +576,16 @@ with tab_news:
     col_a, col_b = st.columns([2, 1])
     with col_a:
         if fo_raw is not None:
-            symbols = sorted(fo_raw[fo_raw["FinInstrmTp"].astype(str).str.strip() == "STF"]["TckrSymb"].unique())
+            symbols = sorted(
+                fo_raw[fo_raw["FinInstrmTp"].astype(str).str.strip() == "STF"]["TckrSymb"].unique()
+            )
         else:
             symbols = ["RELIANCE", "HDFCBANK", "TATASTEEL", "BEL", "HAL", "ICICIBANK"]
         chosen_stock = st.selectbox("Select F&O Stock for News", symbols)
     with col_b:
-        news_mode = st.radio("Feed Type", ["Selected Stock", "FII / DII / Market News"], horizontal=True)
+        news_mode = st.radio(
+            "Feed Type", ["Selected Stock", "FII / DII / Market News"], horizontal=True
+        )
 
     query = chosen_stock if news_mode == "Selected Stock" else "FII DII Nifty F&O bulk block deal"
     with st.spinner(f"Fetching news for {query}..."):
@@ -532,4 +597,4 @@ with tab_news:
         for art in articles:
             with st.container(border=True):
                 st.markdown(f"**[{art['title']}]({art['link']})**")
-                st.caption(f"{art['source']}  •  {art['published']}")
+                st.caption(f"{art['source
