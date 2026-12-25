@@ -597,4 +597,4 @@ with tab_news:
         for art in articles:
             with st.container(border=True):
                 st.markdown(f"**[{art['title']}]({art['link']})**")
-                st.caption(f"{art['source
+                st.caption(f"{art['source']}  •  {art['published']}")
