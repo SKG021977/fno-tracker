@@ -102,6 +102,44 @@ def fetch_google_news(query: str, max_items: int = 8):
     return articles
 
 
+def suggest_strike(price: float) -> float:
+    if price >= 10000:
+        step = 250
+    elif price >= 2500:
+        step = 100
+    elif price >= 1000:
+        step = 20
+    elif price >= 300:
+        step = 10
+    elif price >= 100:
+        step = 5
+    else:
+        step = 2.5
+    return round(round(price / step) * step, 1)
+
+
+def add_trade_levels(row):
+    price = row["Fut_Close"]
+    buildup = row["Buildup"]
+    strike = suggest_strike(price)
+    if buildup in ("Long Buildup", "Short Covering"):
+        entry = round(price * 1.003, 2)
+        sl = round(price * 0.985, 2)
+        t1 = round(price * 1.030, 2)
+        t2 = round(price * 1.048, 2)
+        opt = f"{strike:g} CE"
+    elif buildup in ("Short Buildup", "Long Unwinding"):
+        entry = round(price * 0.997, 2)
+        sl = round(price * 1.015, 2)
+        t1 = round(price * 0.970, 2)
+        t2 = round(price * 0.952, 2)
+        opt = f"{strike:g} PE"
+    else:
+        entry = sl = t1 = t2 = None
+        opt = "-"
+    return pd.Series([entry, sl, t1, t2, opt])
+
+
 def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None):
     if "FinInstrmTp" in fo_df.columns:
         fut = fo_df[fo_df["FinInstrmTp"].astype(str).str.strip() == "STF"].copy()
@@ -169,6 +207,11 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
     merged["DELIV_PER"] = merged["DELIV_PER"].fillna(0).round(2)
     merged = merged.rename(columns={"TckrSymb": "Symbol", "ClsPric": "Fut_Close"})
 
+    # Add automatic Entry, Stop-Loss, Target 1, Target 2, and Option Strike
+    merged[["Entry_Trigger", "Stop_Loss", "Target_1", "Target_2", "Suggested_Option"]] = merged.apply(
+        add_trade_levels, axis=1
+    )
+
     cols = [
         "Symbol",
         "Buildup",
@@ -177,6 +220,11 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
         "OI_Chg_%",
         "DELIV_PER",
         "Turnover_Cr",
+        "Entry_Trigger",
+        "Stop_Loss",
+        "Target_1",
+        "Target_2",
+        "Suggested_Option",
         "Total_OI",
         "Chg_OI",
     ]
@@ -187,7 +235,7 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Tracks stock-level institutional footprints (Futures OI Buildup + Cash Delivery %), "
-    "Aggregate FII/DII/Pro OI, and live Google News RSS."
+    "Top 3 Buy/Sell 3-Leg GTT Trade Plans, Aggregate FII/DII/Pro OI, and live Google News RSS."
 )
 
 with st.sidebar:
@@ -214,34 +262,88 @@ with st.spinner("Fetching NSE EOD files..."):
     cash_raw = load_sec_bhavdata(datetime.combine(selected_date, datetime.min.time()))
     part_oi = load_participant_oi(datetime.combine(selected_date, datetime.min.time()))
 
-tab_scanner, tab_fii, tab_news = st.tabs(
-    ["🔍 F&O Stock Scanner", "🏦 FII / DII / Pro OI", "📰 Live Stock & Market News"]
+tab_plans, tab_scanner, tab_fii, tab_news = st.tabs(
+    [
+        "🎯 Top 3 Trade Plans (3-Leg GTT)",
+        "🔍 F&O Stock Scanner",
+        "🏦 FII / DII / Pro OI",
+        "📰 Live Stock & Market News",
+    ]
 )
 
+df_full = pd.DataFrame()
+if fo_raw is not None:
+    df_full = process_institutional_data(fo_raw, cash_raw)
+
+with tab_plans:
+    st.subheader("Top 3 Buy & Top 3 Sell — Auto 3-Leg GTT Summary")
+    st.caption(
+        "Levels are auto-calculated from EOD Futures Close using a ~1:2 risk-reward framework "
+        "(Entry ±0.3%, Stop-Loss ±1.5%, Target 1 ±3.0%, Target 2 ±4.8%). Always confirm with live market breadth after 9:30 AM IST."
+    )
+    if df_full.empty:
+        st.warning(
+            f"No F&O Bhavcopy available for **{selected_date.strftime('%d-%b-%Y')}**. "
+            "Select the previous trading day in the sidebar."
+        )
+    else:
+        # Exclude extreme corporate-action / bad-print outliers
+        clean = df_full[(df_full["Price_Chg_%"].abs() <= 15) & (df_full["OI_Chg_%"] <= 100) & (df_full["Turnover_Cr"] >= 500)].copy()
+
+        def pick_top_3(buildup_type: str):
+            sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 50) & (clean["OI_Chg_%"] >= 2.0)]
+            if len(sub) < 3:
+                sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 45)]
+            if len(sub) < 3:
+                sub = clean[clean["Buildup"] == buildup_type]
+            return sub.sort_values(["OI_Chg_%", "DELIV_PER"], ascending=[False, False]).head(3)
+
+        top_sell = pick_top_3("Short Buildup")
+        top_buy = pick_top_3("Long Buildup")
+
+        plan_cols = [
+            "Symbol",
+            "Fut_Close",
+            "OI_Chg_%",
+            "DELIV_PER",
+            "Entry_Trigger",
+            "Stop_Loss",
+            "Target_1",
+            "Target_2",
+            "Suggested_Option",
+        ]
+
+        st.markdown("### 🔻 Top 3 Sell Setups (Put Options / Short)")
+        st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
+
+        st.markdown("### 🔺 Top 3 Buy Setups (Call Options / Long)")
+        st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
+
+        st.info(
+            "Option GTT Tip: Prefer the next-month expiry during expiry week to avoid theta decay. "
+            "For option premiums, set Leg 2 SL ~25–30% below premium and Leg 3 Target ~50–60% above."
+        )
+
 with tab_scanner:
-    if fo_raw is None:
+    if df_full.empty:
         st.warning(
             f"No F&O Bhavcopy available for **{selected_date.strftime('%d-%b-%Y')}** "
             "(weekend, holiday, or NSE hasn't uploaded it yet). Try an earlier trading day."
         )
     else:
-        df = process_institutional_data(fo_raw, cash_raw)
-
-        # Apply sidebar filters
         effective_min_deliv = max(min_delivery, 50) if high_delivery_only else min_delivery
-        filtered = df[
-            df["Buildup"].isin(buildup_filter)
-            & (df["DELIV_PER"] >= effective_min_deliv)
-            & (df["OI_Chg_%"].abs() >= min_oi_chg)
+        filtered = df_full[
+            df_full["Buildup"].isin(buildup_filter)
+            & (df_full["DELIV_PER"] >= effective_min_deliv)
+            & (df_full["OI_Chg_%"].abs() >= min_oi_chg)
         ]
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Long Buildup", int((df["Buildup"] == "Long Buildup").sum()))
-        c2.metric("Short Buildup", int((df["Buildup"] == "Short Buildup").sum()))
-        c3.metric("Short Covering", int((df["Buildup"] == "Short Covering").sum()))
-        c4.metric("Long Unwinding", int((df["Buildup"] == "Long Unwinding").sum()))
+        c1.metric("Long Buildup", int((df_full["Buildup"] == "Long Buildup").sum()))
+        c2.metric("Short Buildup", int((df_full["Buildup"] == "Short Buildup").sum()))
+        c3.metric("Short Covering", int((df_full["Buildup"] == "Short Covering").sum()))
+        c4.metric("Long Unwinding", int((df_full["Buildup"] == "Long Unwinding").sum()))
 
-        # Stock Search Bar
         search_text = st.text_input(
             "🔎 Search Stock Symbol (e.g., RELIANCE, HDFC, TATASTEEL, BEL)",
             value="",
@@ -270,7 +372,7 @@ with tab_scanner:
                 size="Turnover_Cr",
                 color="Buildup",
                 hover_name="Symbol",
-                hover_data=["DELIV_PER", "Fut_Close"],
+                hover_data=["DELIV_PER", "Fut_Close", "Suggested_Option"],
                 color_discrete_map={
                     "Long Buildup": "#00C853",
                     "Short Buildup": "#D50000",
