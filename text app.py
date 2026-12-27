@@ -1,4 +1,6 @@
+import gzip
 import io
+import json
 import zipfile
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -28,6 +30,9 @@ HEADERS = {
 }
 
 UPSTOX_TOKEN = st.secrets.get("UPSTOX_ANALYTICS_TOKEN", "").strip()
+
+if "paper_trades" not in st.session_state:
+    st.session_state.paper_trades = []
 
 
 def get_session():
@@ -106,15 +111,11 @@ def load_ban_list():
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_upstox_symbol_map():
-    """Downloads Upstox's NSE JSON instrument master to map Symbol -> instrument_key."""
     url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
     try:
         resp = requests.get(url, timeout=25)
         if resp.status_code != 200:
-            return {}
-        import gzip
-        import json
-
+            return {"NIFTY": "NSE_INDEX|Nifty 50"}
         data = json.loads(gzip.decompress(resp.content).decode("utf-8"))
         sym_map = {"NIFTY": "NSE_INDEX|Nifty 50"}
         for item in data:
@@ -132,7 +133,6 @@ def load_upstox_symbol_map():
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_upstox_quote(instrument_key: str, token: str):
-    """Fetches live LTP and % change from Upstox v2 Full Market Quote API."""
     if not token or not instrument_key:
         return None, None
     url = "https://api.upstox.com/v2/market-quote/quotes"
@@ -168,7 +168,6 @@ def fetch_upstox_quote(instrument_key: str, token: str):
 
 @st.cache_data(ttl=120, show_spinner=False)
 def fetch_yfinance_quote(ticker: str):
-    """Fallback quote fetcher via Yahoo Finance."""
     try:
         t = yf.Ticker(ticker)
         hist = t.history(period="5d", interval="1d")
@@ -183,7 +182,6 @@ def fetch_yfinance_quote(ticker: str):
 
 
 def get_live_quote_smart(symbol: str, sym_map: dict, token: str):
-    """Tries Upstox Analytics API first; falls back to Yahoo Finance automatically."""
     if token:
         inst_key = sym_map.get(symbol.upper())
         if inst_key:
@@ -250,6 +248,8 @@ def get_live_status(ltp, entry, sl, t1, side: str) -> str:
 def get_alignment_tag(live_pct, side: str) -> str:
     if live_pct is None:
         return "⏳ Quote Missing"
+    if live_pct == 0:
+        return "⏸ Market Closed / Flat"
     if side == "BUY":
         return "✅ Aligned (Bullish)" if live_pct > 0 else "⚠️ Diverging (Red)"
     else:
@@ -274,6 +274,26 @@ def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str
     out["Live_Alignment"] = aligns
     out["Live_Status"] = statuses
     return out
+
+
+def log_paper_trade(row: dict, side: str, market_bias: str):
+    """Adds a trade to the in-session 1-week paper log."""
+    entry_price = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
+    trade = {
+        "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "Market_Bias": market_bias,
+        "Symbol": row["Symbol"],
+        "Side": side,
+        "Option": row.get("Suggested_Option", "-"),
+        "Entry_Price": float(entry_price),
+        "Stop_Loss": float(row["Stop_Loss"]),
+        "Target_1": float(row["Target_1"]),
+        "Status": "Open",
+        "Exit_Price": None,
+        "Notes": "",
+    }
+    st.session_state.paper_trades.append(trade)
+    st.toast(f"Logged Paper {side}: {row['Symbol']} @ {entry_price}", icon="📝")
 
 
 def suggest_strike(price: float) -> float:
@@ -415,7 +435,8 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses the latest NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "and checks live market direction (Upstox Read-Only API with Yahoo fallback)."
+    "checks live market direction (Upstox Read-Only API with Yahoo fallback), "
+    "and tracks dummy trades in your 1-Week Paper Tab."
 )
 
 with st.sidebar:
@@ -464,9 +485,10 @@ if fo_raw is not None and effective_date.date() != selected_date:
         f"Automatically loaded the latest available trading day: **{effective_date.strftime('%d-%b-%Y')}**."
     )
 
-tab_plans, tab_scanner, tab_fii, tab_news = st.tabs(
+tab_plans, tab_paper, tab_scanner, tab_fii, tab_news = st.tabs(
     [
         "🎯 Smart Trade Plans (EOD + Live)",
+        "📝 Paper Trade (1-Week Review)",
         "🔍 F&O Stock Scanner",
         "🏦 FII / DII / Pro OI",
         "📰 Live Stock & Market News",
@@ -567,6 +589,14 @@ with tab_plans:
             )
             st.markdown(label)
             st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
+            if not top_buy.empty:
+                btn_cols = st.columns(len(top_buy))
+                for idx, (_, r) in enumerate(top_buy.iterrows()):
+                    if btn_cols[idx].button(
+                        f"📝 Paper BUY {r['Symbol']}",
+                        key=f"p_buy_{r['Symbol']}",
+                    ):
+                        log_paper_trade(r.to_dict(), "BUY", market_mode)
 
         def show_sell_block(is_primary: bool):
             label = (
@@ -576,6 +606,14 @@ with tab_plans:
             )
             st.markdown(label)
             st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
+            if not top_sell.empty:
+                btn_cols = st.columns(len(top_sell))
+                for idx, (_, r) in enumerate(top_sell.iterrows()):
+                    if btn_cols[idx].button(
+                        f"📝 Paper SELL {r['Symbol']}",
+                        key=f"p_sell_{r['Symbol']}",
+                    ):
+                        log_paper_trade(r.to_dict(), "SELL", market_mode)
 
         if market_mode == "BEARISH":
             show_sell_block(is_primary=True)
@@ -588,7 +626,117 @@ with tab_plans:
             show_buy_block(is_primary=False)
 
         st.info(
-            "Verify exact live option premiums and bid-ask spreads in Upstox before placing your 3-leg GTT orders."
+            "Tap any **📝 Paper BUY / SELL** button above to log a dummy trade into your **Paper Trade (1-Week Review)** tab."
+        )
+
+with tab_paper:
+    st.subheader("📝 1-Week Paper Trade Review Log")
+    st.caption(
+        "No real money is used here. Log dummy trades from the Smart Trade Plans tab, "
+        "track live P&L %, and export your CSV at the end of each day so you can reload it anytime."
+    )
+
+    col_up, col_clear = st.columns([3, 1])
+    with col_up:
+        uploaded_csv = st.file_uploader(
+            "📂 Reload Saved Paper Trade CSV (from previous day)",
+            type=["csv"],
+            key="paper_csv_upload",
+        )
+        if uploaded_csv is not None and st.button("Load CSV into Log"):
+            try:
+                loaded_df = pd.read_csv(uploaded_csv)
+                st.session_state.paper_trades = loaded_df.to_dict(orient="records")
+                st.success(f"Loaded {len(st.session_state.paper_trades)} trades from CSV.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+
+    with col_clear:
+        st.write("")
+        st.write("")
+        if st.button("🗑️ Clear Paper Log"):
+            st.session_state.paper_trades = []
+            st.rerun()
+
+    if not st.session_state.paper_trades:
+        st.info(
+            "No paper trades logged yet. Go to **🎯 Smart Trade Plans (EOD + Live)** and tap "
+            "**📝 Paper BUY / SELL** on 1–2 setups at 9:30 AM to start your 1-week review."
+        )
+    else:
+        rows = []
+        wins = 0
+        losses = 0
+        total_pnl_pct = 0.0
+
+        for i, t in enumerate(st.session_state.paper_trades):
+            sym = t["Symbol"]
+            side = t["Side"]
+            entry = float(t["Entry_Price"])
+            sl = float(t["Stop_Loss"])
+            t1 = float(t["Target_1"])
+            ltp, _, src = get_live_quote_smart(sym, sym_map, UPSTOX_TOKEN)
+            curr_price = ltp if ltp is not None else entry
+
+            if side == "BUY":
+                pnl_pct = round(((curr_price - entry) / entry) * 100, 2) if entry else 0.0
+                if curr_price >= t1:
+                    auto_status = "🎯 Target 1 Hit (Win)"
+                    wins += 1
+                elif curr_price <= sl:
+                    auto_status = "🛑 Stop-Loss Hit (Loss)"
+                    losses += 1
+                else:
+                    auto_status = "🟡 Open"
+            else:
+                pnl_pct = round(((entry - curr_price) / entry) * 100, 2) if entry else 0.0
+                if curr_price <= t1:
+                    auto_status = "🎯 Target 1 Hit (Win)"
+                    wins += 1
+                elif curr_price >= sl:
+                    auto_status = "🛑 Stop-Loss Hit (Loss)"
+                    losses += 1
+                else:
+                    auto_status = "🟡 Open"
+
+            total_pnl_pct += pnl_pct
+            rows.append(
+                {
+                    "#": i + 1,
+                    "Date": t["Date"],
+                    "Bias": t.get("Market_Bias", "-"),
+                    "Symbol": sym,
+                    "Side": side,
+                    "Option": t.get("Option", "-"),
+                    "Entry": entry,
+                    "Live_LTP": curr_price,
+                    "Stop_Loss": sl,
+                    "Target_1": t1,
+                    "P&L_%": pnl_pct,
+                    "Status": auto_status,
+                    "Feed": src,
+                }
+            )
+
+        closed_count = wins + losses
+        win_rate = round((wins / closed_count) * 100, 1) if closed_count > 0 else 0.0
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total Logged Trades", len(rows))
+        m2.metric("Wins / Losses", f"{wins} / {losses}")
+        m3.metric("Win Rate (Closed)", f"{win_rate}%")
+        m4.metric("Total Simulated P&L %", f"{total_pnl_pct:+.2f}%")
+
+        paper_df = pd.DataFrame(rows)
+        st.dataframe(paper_df, use_container_width=True, hide_index=True)
+
+        export_df = pd.DataFrame(st.session_state.paper_trades)
+        st.download_button(
+            "⬇️ Export Paper Log CSV (Backup for Next Day)",
+            export_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"fno_paper_log_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
         )
 
 with tab_scanner:
