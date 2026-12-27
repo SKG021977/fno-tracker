@@ -27,6 +27,8 @@ HEADERS = {
     "Referer": "https://www.nseindia.com/",
 }
 
+UPSTOX_TOKEN = st.secrets.get("UPSTOX_ANALYTICS_TOKEN", "").strip()
+
 
 def get_session():
     session = requests.Session()
@@ -87,7 +89,6 @@ def load_participant_oi(date_obj: datetime):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_ban_list():
-    """Fetches NSE's official securities-in-ban list (fo_secban.csv)."""
     url = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
     content = fetch_url(url)
     if not content:
@@ -103,8 +104,98 @@ def load_ban_list():
     return banned
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_upstox_symbol_map():
+    """Downloads Upstox's NSE JSON instrument master to map Symbol -> instrument_key."""
+    url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    try:
+        resp = requests.get(url, timeout=25)
+        if resp.status_code != 200:
+            return {}
+        import gzip
+        import json
+
+        data = json.loads(gzip.decompress(resp.content).decode("utf-8"))
+        sym_map = {"NIFTY": "NSE_INDEX|Nifty 50"}
+        for item in data:
+            if (
+                item.get("segment") == "NSE_EQ"
+                and item.get("instrument_type") == "EQ"
+                and item.get("trading_symbol")
+                and item.get("instrument_key")
+            ):
+                sym_map[item["trading_symbol"].upper()] = item["instrument_key"]
+        return sym_map
+    except Exception:
+        return {"NIFTY": "NSE_INDEX|Nifty 50"}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_upstox_quote(instrument_key: str, token: str):
+    """Fetches live LTP and % change from Upstox v2 Full Market Quote API."""
+    if not token or not instrument_key:
+        return None, None
+    url = "https://api.upstox.com/v2/market-quote/quotes"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        resp = requests.get(url, headers=headers, params={"instrument_key": instrument_key}, timeout=10)
+        if resp.status_code != 200:
+            return None, None
+        payload = resp.json().get("data", {})
+        if not payload:
+            return None, None
+        quote_obj = next(iter(payload.values()))
+        ltp = quote_obj.get("last_price")
+        net_chg = quote_obj.get("net_change")
+        ohlc = quote_obj.get("ohlc", {}) or {}
+        prev_close = ohlc.get("close")
+        if ltp is None:
+            return None, None
+        ltp = float(ltp)
+        if prev_close and float(prev_close) > 0:
+            pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
+        elif net_chg is not None and (ltp - float(net_chg)) != 0:
+            pct = round((float(net_chg) / (ltp - float(net_chg))) * 100, 2)
+        else:
+            pct = 0.0
+        return round(ltp, 2), pct
+    except Exception:
+        return None, None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_yfinance_quote(ticker: str):
+    """Fallback quote fetcher via Yahoo Finance."""
+    try:
+        t = yf.Ticker(ticker)
+        hist = t.history(period="5d", interval="1d")
+        if hist.empty:
+            return None, None
+        ltp = float(hist["Close"].iloc[-1])
+        prev = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else ltp
+        pct = round(((ltp - prev) / prev) * 100, 2) if prev else 0.0
+        return round(ltp, 2), pct
+    except Exception:
+        return None, None
+
+
+def get_live_quote_smart(symbol: str, sym_map: dict, token: str):
+    """Tries Upstox Analytics API first; falls back to Yahoo Finance automatically."""
+    if token:
+        inst_key = sym_map.get(symbol.upper())
+        if inst_key:
+            ltp, pct = fetch_upstox_quote(inst_key, token)
+            if ltp is not None:
+                return ltp, pct, "Upstox"
+    yf_ticker = "^NSEI" if symbol.upper() == "NIFTY" else f"{symbol.upper()}.NS"
+    ltp, pct = fetch_yfinance_quote(yf_ticker)
+    return ltp, pct, "Yahoo"
+
+
 def find_latest_available_data(start_date: datetime, max_lookback: int = 7):
-    """Steps backward up to max_lookback days to find the latest published NSE Bhavcopy."""
     for i in range(max_lookback + 1):
         candidate = start_date - timedelta(days=i)
         if candidate.weekday() >= 5:
@@ -133,22 +224,6 @@ def fetch_google_news(query: str, max_items: int = 8):
             }
         )
     return articles
-
-
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_live_quote(ticker: str):
-    """Fetches latest price and % change from Yahoo Finance (cached 2 min)."""
-    try:
-        t = yf.Ticker(ticker)
-        hist = t.history(period="5d", interval="1d")
-        if hist.empty:
-            return None, None
-        ltp = float(hist["Close"].iloc[-1])
-        prev = float(hist["Close"].iloc[-2]) if len(hist) >= 2 else ltp
-        pct = round(((ltp - prev) / prev) * 100, 2) if prev else 0.0
-        return round(ltp, 2), pct
-    except Exception:
-        return None, None
 
 
 def get_live_status(ltp, entry, sl, t1, side: str) -> str:
@@ -181,19 +256,21 @@ def get_alignment_tag(live_pct, side: str) -> str:
         return "✅ Aligned (Bearish)" if live_pct < 0 else "⚠️ Diverging (Green)"
 
 
-def enrich_with_live(plan_df: pd.DataFrame, side: str) -> pd.DataFrame:
+def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str) -> pd.DataFrame:
     out = plan_df.copy()
-    ltps, pcts, statuses, aligns = [], [], [], []
+    ltps, pcts, sources, statuses, aligns = [], [], [], [], []
     for _, row in out.iterrows():
-        ltp, pct = fetch_live_quote(f"{row['Symbol']}.NS")
+        ltp, pct, src = get_live_quote_smart(row["Symbol"], sym_map, token)
         ltps.append(ltp)
         pcts.append(pct)
+        sources.append(src)
         statuses.append(
             get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side)
         )
         aligns.append(get_alignment_tag(pct, side))
     out["Live_LTP"] = ltps
     out["Live_Chg_%"] = pcts
+    out["Feed"] = sources
     out["Live_Alignment"] = aligns
     out["Live_Status"] = statuses
     return out
@@ -337,21 +414,26 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
 # ---------------- UI ----------------
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
-    "Automatically uses the latest available NSE EOD Bhavcopy + Cash Delivery data, "
-    "excludes F&O ban stocks, and checks live market direction (Bullish / Bearish) "
-    "before prioritizing 3-Leg GTT Trade Plans."
+    "Uses the latest NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
+    "and checks live market direction (Upstox Read-Only API with Yahoo fallback)."
 )
 
 with st.sidebar:
     st.header("⚙️ Controls")
+    if UPSTOX_TOKEN:
+        st.success("🔒 Upstox Read-Only Token Connected")
+    else:
+        st.warning("Using Yahoo Finance (no Upstox token in Secrets)")
+
     default_date = datetime.now()
     if default_date.weekday() >= 5:
         default_date -= timedelta(days=default_date.weekday() - 4)
     selected_date = st.date_input("Select Trading Date (EOD)", value=default_date)
     auto_fallback = st.toggle("🗓️ Auto-Use Last Trading Day on Holidays", value=True)
-    check_live = st.toggle("📡 Auto-Check Live Market (Yahoo Finance)", value=True)
+    check_live = st.toggle("📡 Auto-Check Live Market", value=True)
     if st.button("🔄 Refresh Live Prices Now"):
-        fetch_live_quote.clear()
+        fetch_upstox_quote.clear()
+        fetch_yfinance_quote.clear()
         st.rerun()
 
     st.divider()
@@ -374,6 +456,7 @@ with st.spinner("Fetching NSE EOD files & F&O Ban list..."):
         cash_raw = load_sec_bhavdata(req_dt)
         part_oi = load_participant_oi(req_dt)
     ban_symbols = load_ban_list()
+    sym_map = load_upstox_symbol_map() if UPSTOX_TOKEN else {"NIFTY": "NSE_INDEX|Nifty 50"}
 
 if fo_raw is not None and effective_date.date() != selected_date:
     st.info(
@@ -404,24 +487,24 @@ with tab_plans:
 
     market_mode = "SIDEWAYS"
     if check_live:
-        nifty_ltp, nifty_pct = fetch_live_quote("^NSEI")
+        nifty_ltp, nifty_pct, nifty_src = get_live_quote_smart("NIFTY", sym_map, UPSTOX_TOKEN)
         if nifty_ltp is not None:
             if nifty_pct >= 0.25:
                 market_mode = "BULLISH"
                 st.success(
-                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Prioritizing **Buy / Call** Setups"
                 )
             elif nifty_pct <= -0.25:
                 market_mode = "BEARISH"
                 st.error(
-                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Prioritizing **Sell / Put** Setups"
                 )
             else:
                 market_mode = "SIDEWAYS"
                 st.warning(
-                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** | "
+                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Trade Breakouts Only"
                 )
 
@@ -452,8 +535,8 @@ with tab_plans:
 
         if check_live:
             with st.spinner("Checking live prices & alignment for Top 3 Sell & Top 3 Buy..."):
-                top_sell = enrich_with_live(top_sell, "SELL")
-                top_buy = enrich_with_live(top_buy, "BUY")
+                top_sell = enrich_with_live(top_sell, "SELL", sym_map, UPSTOX_TOKEN)
+                top_buy = enrich_with_live(top_buy, "BUY", sym_map, UPSTOX_TOKEN)
 
         plan_cols = [
             "Symbol",
@@ -471,6 +554,7 @@ with tab_plans:
                 "Symbol",
                 "Live_LTP",
                 "Live_Chg_%",
+                "Feed",
                 "Live_Alignment",
                 "Live_Status",
             ] + plan_cols[1:]
