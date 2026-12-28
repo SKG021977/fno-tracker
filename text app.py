@@ -110,25 +110,34 @@ def load_ban_list():
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_upstox_symbol_map():
+def load_upstox_instruments():
+    """Loads equity instrument keys AND stock option lot sizes from Upstox's NSE instrument file."""
     url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+    sym_map = {"NIFTY": "NSE_INDEX|Nifty 50"}
+    lot_map = {}
     try:
         resp = requests.get(url, timeout=25)
         if resp.status_code != 200:
-            return {"NIFTY": "NSE_INDEX|Nifty 50"}
+            return sym_map, lot_map
         data = json.loads(gzip.decompress(resp.content).decode("utf-8"))
-        sym_map = {"NIFTY": "NSE_INDEX|Nifty 50"}
         for item in data:
+            seg = item.get("segment")
+            itype = item.get("instrument_type")
             if (
-                item.get("segment") == "NSE_EQ"
-                and item.get("instrument_type") == "EQ"
+                seg == "NSE_EQ"
+                and itype == "EQ"
                 and item.get("trading_symbol")
                 and item.get("instrument_key")
             ):
                 sym_map[item["trading_symbol"].upper()] = item["instrument_key"]
-        return sym_map
+            elif seg == "NSE_FO" and itype in ("CE", "PE"):
+                underlying = (item.get("underlying_symbol") or "").upper()
+                lot_size = item.get("lot_size")
+                if underlying and lot_size and underlying not in lot_map:
+                    lot_map[underlying] = int(lot_size)
+        return sym_map, lot_map
     except Exception:
-        return {"NIFTY": "NSE_INDEX|Nifty 50"}
+        return sym_map, lot_map
 
 
 @st.cache_data(ttl=55, show_spinner=False)
@@ -168,6 +177,51 @@ def fetch_upstox_quote(instrument_key: str, token: str):
         return round(ltp, 2), pct
     except Exception:
         return None, None
+
+
+@st.cache_data(ttl=55, show_spinner=False)
+def fetch_upstox_option_chain(
+    instrument_key: str, expiry_iso: str, target_strike: float, opt_type: str, token: str
+):
+    """Fetches live Option Chain from Upstox v2 and returns (opt_ltp, opt_iv, opt_key, matched_strike)."""
+    if not token or not instrument_key or not expiry_iso or opt_type not in ("CE", "PE"):
+        return None, None, None, None
+    url = "https://api.upstox.com/v2/option/chain"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    params = {
+        "instrument_key": instrument_key,
+        "expiry_date": expiry_iso,
+    }
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=12)
+        if resp.status_code != 200:
+            return None, None, None, None
+        rows = resp.json().get("data", [])
+        if not rows:
+            return None, None, None, None
+
+        # Pick exact strike match or closest available strike
+        best_row = min(
+            rows,
+            key=lambda r: abs(float(r.get("strike_price", 0)) - float(target_strike)),
+        )
+        matched_strike = float(best_row.get("strike_price", target_strike))
+        side_key = "call_options" if opt_type == "CE" else "put_options"
+        side_obj = best_row.get(side_key) or {}
+        mdata = side_obj.get("market_data") or {}
+        greeks = side_obj.get("option_greeks") or {}
+
+        ltp = mdata.get("ltp")
+        iv = greeks.get("iv")
+        opt_key = side_obj.get("instrument_key")
+        ltp_val = round(float(ltp), 2) if ltp is not None else None
+        iv_val = round(float(iv), 2) if iv is not None else None
+        return ltp_val, iv_val, opt_key, matched_strike
+    except Exception:
+        return None, None, None, None
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -260,11 +314,39 @@ def get_alignment_tag(live_pct, side: str) -> str:
         return "✅ Aligned (Bearish)" if live_pct < 0 else "⚠️ Diverging (Green)"
 
 
-def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str) -> pd.DataFrame:
+def parse_option_label(opt_label: str):
+    """Parses '22000 PE' -> (22000.0, 'PE')."""
+    if not opt_label or opt_label == "-":
+        return None, None
+    parts = str(opt_label).strip().split()
+    if len(parts) != 2:
+        return None, None
+    try:
+        return float(parts[0]), parts[1].upper()
+    except ValueError:
+        return None, None
+
+
+def expiry_to_iso(expiry_str: str) -> str | None:
+    """Converts '25-Jan-2027' -> '2027-01-25'."""
+    if not expiry_str or expiry_str == "-":
+        return None
+    try:
+        return datetime.strptime(expiry_str, "%d-%b-%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def enrich_with_live(
+    plan_df: pd.DataFrame, side: str, sym_map: dict, lot_map: dict, token: str
+) -> pd.DataFrame:
     out = plan_df.copy()
     ltps, pcts, sources, statuses, aligns = [], [], [], [], []
+    opt_ltps, opt_ivs, opt_keys, lot_sizes, opt_labels = [], [], [], [], []
+
     for _, row in out.iterrows():
-        ltp, pct, src = get_live_quote_smart(row["Symbol"], sym_map, token)
+        sym = row["Symbol"]
+        ltp, pct, src = get_live_quote_smart(sym, sym_map, token)
         ltps.append(ltp)
         pcts.append(pct)
         sources.append(src)
@@ -272,17 +354,45 @@ def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str
             get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side)
         )
         aligns.append(get_alignment_tag(pct, side))
+
+        lot_sizes.append(lot_map.get(sym.upper(), 1))
+        opt_label = row.get("Suggested_Option", "-")
+        strike, opt_type = parse_option_label(opt_label)
+        exp_iso = expiry_to_iso(row.get("Expiry_Date", ""))
+        inst_key = sym_map.get(sym.upper())
+
+        if token and inst_key and exp_iso and strike is not None and opt_type in ("CE", "PE"):
+            o_ltp, o_iv, o_key, matched_strike = fetch_upstox_option_chain(
+                inst_key, exp_iso, strike, opt_type, token
+            )
+            opt_ltps.append(o_ltp)
+            opt_ivs.append(o_iv)
+            opt_keys.append(o_key)
+            if matched_strike is not None:
+                opt_labels.append(f"{matched_strike:g} {opt_type}")
+            else:
+                opt_labels.append(opt_label)
+        else:
+            opt_ltps.append(None)
+            opt_ivs.append(None)
+            opt_keys.append(None)
+            opt_labels.append(opt_label)
+
     out["Live_LTP"] = ltps
     out["Live_Chg_%"] = pcts
     out["Feed"] = sources
     out["Live_Alignment"] = aligns
     out["Live_Status"] = statuses
+    out["Suggested_Option"] = opt_labels
+    out["Option_LTP"] = opt_ltps
+    out["Option_IV_%"] = opt_ivs
+    out["Option_Key"] = opt_keys
+    out["Lot_Size"] = lot_sizes
     return out
 
 
 def log_paper_trade(row: dict, side: str, market_bias: str):
-    """Logs a paper trade with SL, Target 1, Target 2 calculated from Entry_Price,
-    and initializes Peak_Price & Trailing_Active for auto-trailing SL."""
+    """Logs a paper trade with underlying SL/T1/T2 AND live Option Chain entry/lot size."""
     raw_entry = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
     entry_price = round(float(raw_entry), 2)
 
@@ -295,6 +405,10 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         t1 = round(entry_price * 0.970, 2)
         t2 = round(entry_price * 0.952, 2)
 
+    opt_entry = row.get("Option_LTP")
+    opt_entry_val = round(float(opt_entry), 2) if opt_entry is not None and pd.notna(opt_entry) else None
+    lot_size = int(row.get("Lot_Size", 1) or 1)
+
     trade = {
         "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "Market_Bias": market_bias,
@@ -302,6 +416,10 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         "Side": side,
         "Option": row.get("Suggested_Option", "-"),
         "Expiry_Date": row.get("Expiry_Date", "-"),
+        "Option_Key": row.get("Option_Key"),
+        "Lot_Size": lot_size,
+        "Option_Entry": opt_entry_val,
+        "Option_Exit": None,
         "Entry_Price": entry_price,
         "Stop_Loss": sl,
         "Target_1": t1,
@@ -313,8 +431,9 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         "Notes": "",
     }
     st.session_state.paper_trades.append(trade)
+    opt_msg = f" | Opt ₹{opt_entry_val:,.2f} (Lot {lot_size})" if opt_entry_val is not None else ""
     st.toast(
-        f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}) @ ₹{entry_price:,.2f}",
+        f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}) @ ₹{entry_price:,.2f}{opt_msg}",
         icon="📝",
     )
 
@@ -392,7 +511,6 @@ def process_institutional_data(
                 & (fut["XpryDt"].dt.month > check_dt.month)
             )
         ]
-        # Fall back to nearest expiry for any symbol missing a next-month row
         selected_fut = next_month_fut.groupby("TckrSymb", as_index=False).first()[
             ["TckrSymb", "XpryDt", "ClsPric", "PrvsClsgPric"]
         ]
@@ -496,7 +614,7 @@ def highlight_pnl(val):
 
 
 def render_paper_trade_table(sym_map: dict, token: str):
-    """Renders the Paper Trade summary cards, Auto-Trailing SL logic, and export button."""
+    """Renders Paper Trade summary cards, Auto-Trailing SL logic, live Option Chain P&L, and CSV export."""
     if not st.session_state.paper_trades:
         st.info(
             "No paper trades logged yet. Go to **🎯 Smart Trade Plans (EOD + Live)** and tap "
@@ -510,6 +628,8 @@ def render_paper_trade_table(sym_map: dict, token: str):
     open_count = 0
     total_pnl_rs = 0.0
     total_pnl_pct = 0.0
+    total_opt_pnl_rs = 0.0
+    has_any_opt = False
 
     for i, t in enumerate(st.session_state.paper_trades):
         sym = t["Symbol"]
@@ -535,6 +655,19 @@ def render_paper_trade_table(sym_map: dict, token: str):
 
         ltp, _, src = get_live_quote_smart(sym, sym_map, token)
         live_price = ltp if ltp is not None else entry
+
+        # Live Option Chain LTP (if Option_Key was captured at entry)
+        opt_key = t.get("Option_Key")
+        opt_entry_raw = t.get("Option_Entry")
+        opt_exit_raw = t.get("Option_Exit")
+        lot_size = int(t.get("Lot_Size", 1) or 1) if pd.notna(t.get("Lot_Size", 1)) else 1
+        opt_entry = float(opt_entry_raw) if opt_entry_raw is not None and pd.notna(opt_entry_raw) else None
+        opt_ltp = None
+        if token and opt_key and not is_closed:
+            fetched_opt_ltp, _ = fetch_upstox_quote(str(opt_key), token)
+            opt_ltp = fetched_opt_ltp
+        elif is_closed and opt_exit_raw is not None and pd.notna(opt_exit_raw):
+            opt_ltp = float(opt_exit_raw)
 
         if is_closed:
             eval_price = float(exit_raw)
@@ -564,6 +697,8 @@ def render_paper_trade_table(sym_map: dict, token: str):
                 if live_price >= t2:
                     auto_status = "🎯 Target 2 Hit (Booked)"
                     t["Exit_Price"] = round(live_price, 2)
+                    if opt_ltp is not None:
+                        t["Option_Exit"] = round(opt_ltp, 2)
                     eval_price = live_price
                     wins += 1
                 elif live_price <= sl:
@@ -574,6 +709,8 @@ def render_paper_trade_table(sym_map: dict, token: str):
                         auto_status = "🛑 Stop-Loss Hit (Loss)"
                         losses += 1
                     t["Exit_Price"] = round(sl, 2)
+                    if opt_ltp is not None:
+                        t["Option_Exit"] = round(opt_ltp, 2)
                     eval_price = sl
                 else:
                     auto_status = "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
@@ -594,6 +731,8 @@ def render_paper_trade_table(sym_map: dict, token: str):
                 if live_price <= t2:
                     auto_status = "🎯 Target 2 Hit (Booked)"
                     t["Exit_Price"] = round(live_price, 2)
+                    if opt_ltp is not None:
+                        t["Option_Exit"] = round(opt_ltp, 2)
                     eval_price = live_price
                     wins += 1
                 elif live_price >= sl:
@@ -604,6 +743,8 @@ def render_paper_trade_table(sym_map: dict, token: str):
                         auto_status = "🛑 Stop-Loss Hit (Loss)"
                         losses += 1
                     t["Exit_Price"] = round(sl, 2)
+                    if opt_ltp is not None:
+                        t["Option_Exit"] = round(opt_ltp, 2)
                     eval_price = sl
                 else:
                     auto_status = "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
@@ -617,27 +758,31 @@ def render_paper_trade_table(sym_map: dict, token: str):
             t["Trailing_Active"] = trailing_active
             t["Status"] = auto_status
 
+        opt_pnl_rs = None
+        if opt_entry is not None and opt_ltp is not None:
+            opt_pnl_rs = round((opt_ltp - opt_entry) * lot_size, 2)
+            total_opt_pnl_rs += opt_pnl_rs
+            has_any_opt = True
+
         total_pnl_rs += pnl_rs
         total_pnl_pct += pnl_pct
         rows.append(
             {
                 "#": i + 1,
-                "Date": t["Date"],
                 "Symbol": sym,
                 "Side": side,
                 "Option": t.get("Option", "-"),
                 "Expiry": t.get("Expiry_Date", "-"),
+                "Lot": lot_size,
+                "Opt_Entry": opt_entry,
+                "Opt_LTP": opt_ltp,
+                "Opt_P&L_₹": opt_pnl_rs,
                 "Entry": entry,
                 "Live_LTP": live_price,
                 "Peak": peak_price,
                 "Stop_Loss": round(sl, 2),
                 "Target_1": t1,
                 "Target_2": t2,
-                "Exit": (
-                    float(t["Exit_Price"])
-                    if t.get("Exit_Price") is not None and pd.notna(t.get("Exit_Price"))
-                    else None
-                ),
                 "P&L_₹": pnl_rs,
                 "P&L_%": pnl_pct,
                 "Status": auto_status,
@@ -652,23 +797,28 @@ def render_paper_trade_table(sym_map: dict, token: str):
     m1.metric("Total Logged", len(rows))
     m2.metric("Open / Closed", f"{open_count} / {closed_count}")
     m3.metric("Wins / Losses", f"{wins} / {losses}")
-    m4.metric("Win Rate (Closed)", f"{win_rate}%")
-    m5.metric("Net P&L (₹ / %)", f"₹{total_pnl_rs:+,.2f} ({total_pnl_pct:+.2f}%)")
+    m4.metric("Spot P&L (1 sh)", f"₹{total_pnl_rs:+,.2f} ({total_pnl_pct:+.2f}%)")
+    m5.metric(
+        "Option P&L (1 lot)",
+        f"₹{total_opt_pnl_rs:+,.2f}" if has_any_opt else "—",
+    )
 
     summary_row = {
         "#": "—",
-        "Date": "SUMMARY",
         "Symbol": "TOTAL",
         "Side": f"{open_count} Open",
         "Option": f"{wins}W / {losses}L",
         "Expiry": "—",
+        "Lot": None,
+        "Opt_Entry": None,
+        "Opt_LTP": None,
+        "Opt_P&L_₹": round(total_opt_pnl_rs, 2) if has_any_opt else None,
         "Entry": None,
         "Live_LTP": None,
         "Peak": None,
         "Stop_Loss": None,
         "Target_1": None,
         "Target_2": None,
-        "Exit": None,
         "P&L_₹": round(total_pnl_rs, 2),
         "P&L_%": round(total_pnl_pct, 2),
         "Status": f"Win Rate: {win_rate}%",
@@ -676,15 +826,20 @@ def render_paper_trade_table(sym_map: dict, token: str):
     }
     paper_df = pd.DataFrame(rows + [summary_row])
 
-    styled_df = paper_df.style.map(highlight_pnl, subset=["P&L_₹", "P&L_%"]).format(
+    styled_df = paper_df.style.map(
+        highlight_pnl, subset=["P&L_₹", "P&L_%", "Opt_P&L_₹"]
+    ).format(
         {
+            "Lot": lambda x: f"{int(x)}" if pd.notna(x) else "—",
+            "Opt_Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Opt_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Opt_P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
             "Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Live_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Peak": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Stop_Loss": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Target_1": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Target_2": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Exit": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
             "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
         }
@@ -710,9 +865,8 @@ def live_paper_trade_fragment(sym_map: dict, token: str):
 # ---------------- UI ----------------
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
-    "Uses the latest NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th of the month, "
-    "checks live market direction (Upstox Read-Only API with Yahoo fallback), "
+    "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
+    "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
     "and tracks paper trades with Auto-Trailing SL & 60s Auto-Refresh."
 )
 
@@ -728,9 +882,10 @@ with st.sidebar:
         default_date -= timedelta(days=default_date.weekday() - 4)
     selected_date = st.date_input("Select Trading Date (EOD)", value=default_date)
     auto_fallback = st.toggle("🗓️ Auto-Use Last Trading Day on Holidays", value=True)
-    check_live = st.toggle("📡 Auto-Check Live Market", value=True)
+    check_live = st.toggle("📡 Auto-Check Live Market & Option Chain", value=True)
     if st.button("🔄 Refresh Live Prices Now"):
         fetch_upstox_quote.clear()
+        fetch_upstox_option_chain.clear()
         fetch_yfinance_quote.clear()
         st.rerun()
 
@@ -754,7 +909,10 @@ with st.spinner("Fetching NSE EOD files & F&O Ban list..."):
         cash_raw = load_sec_bhavdata(req_dt)
         part_oi = load_participant_oi(req_dt)
     ban_symbols = load_ban_list()
-    sym_map = load_upstox_symbol_map() if UPSTOX_TOKEN else {"NIFTY": "NSE_INDEX|Nifty 50"}
+    if UPSTOX_TOKEN:
+        sym_map, lot_map = load_upstox_instruments()
+    else:
+        sym_map, lot_map = {"NIFTY": "NSE_INDEX|Nifty 50"}, {}
 
 if fo_raw is not None and effective_date.date() != selected_date:
     st.info(
@@ -781,7 +939,7 @@ if fo_raw is not None:
 
 with tab_plans:
     st.subheader(
-        f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Check"
+        f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Option Chain"
     )
     if rolled_to_next_month and not df_full.empty:
         sample_exp = df_full["Expiry_Date"].mode().iloc[0]
@@ -844,9 +1002,9 @@ with tab_plans:
         top_buy = pick_top_3("Long Buildup")
 
         if check_live:
-            with st.spinner("Checking live prices & alignment for Top 3 Sell & Top 3 Buy..."):
-                top_sell = enrich_with_live(top_sell, "SELL", sym_map, UPSTOX_TOKEN)
-                top_buy = enrich_with_live(top_buy, "BUY", sym_map, UPSTOX_TOKEN)
+            with st.spinner("Checking live prices & Option Chain premiums for Top 3 Sell & Buy..."):
+                top_sell = enrich_with_live(top_sell, "SELL", sym_map, lot_map, UPSTOX_TOKEN)
+                top_buy = enrich_with_live(top_buy, "BUY", sym_map, lot_map, UPSTOX_TOKEN)
 
         plan_cols = [
             "Symbol",
@@ -865,10 +1023,21 @@ with tab_plans:
                 "Symbol",
                 "Live_LTP",
                 "Live_Chg_%",
-                "Feed",
                 "Live_Alignment",
                 "Live_Status",
-            ] + plan_cols[1:]
+                "Suggested_Option",
+                "Expiry_Date",
+                "Option_LTP",
+                "Option_IV_%",
+                "Lot_Size",
+                "Entry_Trigger",
+                "Stop_Loss",
+                "Target_1",
+                "Target_2",
+                "OI_Chg_%",
+                "DELIV_PER",
+                "Feed",
+            ]
 
         def show_buy_block(is_primary: bool):
             label = (
@@ -915,15 +1084,14 @@ with tab_plans:
             show_buy_block(is_primary=False)
 
         st.info(
-            "Tap any **📝 Paper BUY / SELL** button above to log a dummy trade into your **Paper Trade (1-Week Review)** tab."
+            "Tap any **📝 Paper BUY / SELL** button above to log the trade—including its live **Option Premium (`Opt_Entry`)** and **Lot Size**—into your **Paper Trade (1-Week Review)** tab."
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log (Auto-Trailing SL)")
+    st.subheader("📝 1-Week Paper Trade Review Log (Live Option Chain + Auto-Trailing SL)")
     st.caption(
-        "Auto-Trailing Rule: Once **Target 1** is hit, Stop-Loss moves to **Cost (Entry Price)** "
-        "and trails **1.5%** behind the best price (**Peak_Price**). When **Target 2** or the Stop-Loss is hit, "
-        "the **Exit_Price** and **P&L** are locked so booked profits stay saved."
+        "Manages SL/Target on the **underlying stock** (SL moves to Cost at Target 1, trails 1.5% behind Peak) "
+        "and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
 
     auto_refresh_paper = st.toggle(
