@@ -781,7 +781,6 @@ with tab_paper:
         m4.metric("Win Rate (Closed)", f"{win_rate}%")
         m5.metric("Net P&L (₹ / %)", f"₹{total_pnl_rs:+,.2f} ({total_pnl_pct:+.2f}%)")
 
-        # Add Summary / Total Row at the bottom of the trade-wise table
         summary_row = {
             "#": "—",
             "Date": "SUMMARY",
@@ -812,3 +811,105 @@ with tab_paper:
                 "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
             }
         )
+
+        st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+        export_df = pd.DataFrame(st.session_state.paper_trades)
+        st.download_button(
+            "⬇️ Export Paper Log CSV (Backup for Next Day)",
+            export_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"fno_paper_log_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+
+with tab_scanner:
+    if df_full.empty:
+        st.warning("No F&O Bhavcopy available.")
+    else:
+        effective_min_deliv = max(min_delivery, 50) if high_delivery_only else min_delivery
+        filtered = df_full[
+            df_full["Buildup"].isin(buildup_filter)
+            & (df_full["DELIV_PER"] >= effective_min_deliv)
+            & (df_full["OI_Chg_%"].abs() >= min_oi_chg)
+        ]
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Long Buildup", int((df_full["Buildup"] == "Long Buildup").sum()))
+        c2.metric("Short Buildup", int((df_full["Buildup"] == "Short Buildup").sum()))
+        c3.metric("Short Covering", int((df_full["Buildup"] == "Short Covering").sum()))
+        c4.metric("Long Unwinding", int((df_full["Buildup"] == "Long Unwinding").sum()))
+
+        search_text = st.text_input(
+            "🔎 Search Stock Symbol (e.g., RELIANCE, HDFC, TATASTEEL, BEL)",
+            value="",
+        ).strip().upper()
+
+        if search_text:
+            filtered = filtered[filtered["Symbol"].str.contains(search_text, case=False, na=False)]
+
+        st.subheader(f"Filtered F&O Stocks ({len(filtered)} stocks found)")
+        st.dataframe(filtered, use_container_width=True, height=420)
+
+        csv_data = filtered.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "⬇️ Download Filtered CSV",
+            csv_data,
+            file_name=f"fno_institutional_{effective_date.strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+
+        st.subheader("Price % vs OI Change % (Institutional Footprint Map)")
+        if not filtered.empty:
+            fig = px.scatter(
+                filtered,
+                x="OI_Chg_%",
+                y="Price_Chg_%",
+                size="Turnover_Cr",
+                color="Buildup",
+                hover_name="Symbol",
+                hover_data=["DELIV_PER", "Fut_Close", "Suggested_Option"],
+                color_discrete_map={
+                    "Long Buildup": "#00C853",
+                    "Short Buildup": "#D50000",
+                    "Short Covering": "#2962FF",
+                    "Long Unwinding": "#FF6D00",
+                },
+            )
+            fig.add_hline(y=0, line_dash="dash", line_color="gray")
+            fig.add_vline(x=0, line_dash="dash", line_color="gray")
+            st.plotly_chart(fig, use_container_width=True)
+
+with tab_fii:
+    st.subheader(f"Aggregate Participant-Wise Open Interest ({effective_date.strftime('%d-%b-%Y')})")
+    if part_oi is None:
+        st.info("Participant OI CSV not available for this date.")
+    else:
+        st.dataframe(part_oi, use_container_width=True)
+
+with tab_news:
+    st.subheader("Live News & Catalyst Tracker")
+    col_a, col_b = st.columns([2, 1])
+    with col_a:
+        if fo_raw is not None:
+            symbols = sorted(
+                fo_raw[fo_raw["FinInstrmTp"].astype(str).str.strip() == "STF"]["TckrSymb"].unique()
+            )
+        else:
+            symbols = ["RELIANCE", "HDFCBANK", "TATASTEEL", "BEL", "HAL", "ICICIBANK"]
+        chosen_stock = st.selectbox("Select F&O Stock for News", symbols)
+    with col_b:
+        news_mode = st.radio(
+            "Feed Type", ["Selected Stock", "FII / DII / Market News"], horizontal=True
+        )
+
+    query = chosen_stock if news_mode == "Selected Stock" else "FII DII Nifty F&O bulk block deal"
+    with st.spinner(f"Fetching news for {query}..."):
+        articles = fetch_google_news(query, max_items=10)
+
+    if not articles:
+        st.info("No recent news articles returned.")
+    else:
+        for art in articles:
+            with st.container(border=True):
+                st.markdown(f"**[{art['title']}]({art['link']})**")
+                st.caption(f"{art['source']}  •  {art['published']}")
