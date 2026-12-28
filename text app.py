@@ -281,8 +281,8 @@ def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str
 
 
 def log_paper_trade(row: dict, side: str, market_bias: str):
-    """Logs a paper trade and calculates Stop-Loss, Target 1, and Target 2
-    dynamically from the actual logged Entry_Price so risk/reward is always valid."""
+    """Logs a paper trade with SL, Target 1, Target 2 calculated from Entry_Price,
+    and initializes Peak_Price & Trailing_Active for auto-trailing SL."""
     raw_entry = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
     entry_price = round(float(raw_entry), 2)
 
@@ -305,6 +305,8 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         "Stop_Loss": sl,
         "Target_1": t1,
         "Target_2": t2,
+        "Peak_Price": entry_price,
+        "Trailing_Active": False,
         "Status": "Open",
         "Exit_Price": None,
         "Notes": "",
@@ -466,7 +468,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses the latest NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "checks live market direction (Upstox Read-Only API with Yahoo fallback), "
-    "and tracks dummy trades in your 1-Week Paper Tab."
+    "and tracks paper trades with Auto-Trailing Stop-Loss & Locked Profit Booking."
 )
 
 with st.sidebar:
@@ -660,10 +662,11 @@ with tab_plans:
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log")
+    st.subheader("📝 1-Week Paper Trade Review Log (Auto-Trailing SL)")
     st.caption(
-        "No real money is used here. Log dummy trades from Smart Trade Plans, "
-        "track live trade-wise P&L (₹ and %), and export your CSV at market close each day."
+        "Auto-Trailing Rule: Once **Target 1** is hit, Stop-Loss automatically moves to **Cost (Entry Price)** "
+        "and trails **1.5%** behind the best price (**Peak_Price**). When **Target 2** or the Stop-Loss is hit, "
+        "the **Exit_Price** and **P&L** are locked so booked profits stay saved."
     )
 
     col_up, col_clear = st.columns([3, 1])
@@ -715,39 +718,108 @@ with tab_paper:
                 else (round(entry * 1.048, 2) if side == "BUY" else round(entry * 0.952, 2))
             )
 
-            ltp, _, src = get_live_quote_smart(sym, sym_map, UPSTOX_TOKEN)
-            curr_price = ltp if ltp is not None else entry
+            peak_raw = t.get("Peak_Price")
+            peak_price = (
+                float(peak_raw) if peak_raw is not None and pd.notna(peak_raw) else entry
+            )
+            trailing_raw = t.get("Trailing_Active", False)
+            trailing_active = str(trailing_raw).lower() in ("true", "1", "yes")
 
-            if side == "BUY":
-                pnl_rs = round(curr_price - entry, 2)
-                pnl_pct = round(((curr_price - entry) / entry) * 100, 2) if entry else 0.0
-                if curr_price >= t2:
-                    auto_status = "🎯 Target 2 Hit (Win)"
-                    wins += 1
-                elif curr_price >= t1:
-                    auto_status = "🎯 Target 1 Hit (Win)"
-                    wins += 1
-                elif curr_price <= sl:
-                    auto_status = "🛑 Stop-Loss Hit (Loss)"
-                    losses += 1
+            exit_raw = t.get("Exit_Price")
+            is_closed = exit_raw is not None and pd.notna(exit_raw)
+            status_saved = str(t.get("Status", "Open"))
+
+            ltp, _, src = get_live_quote_smart(sym, sym_map, UPSTOX_TOKEN)
+            live_price = ltp if ltp is not None else entry
+
+            if is_closed:
+                # Keep previously booked profit/loss frozen
+                eval_price = float(exit_raw)
+                auto_status = status_saved
+                if side == "BUY":
+                    pnl_rs = round(eval_price - entry, 2)
+                    pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
                 else:
-                    auto_status = "🟡 Open"
-                    open_count += 1
+                    pnl_rs = round(entry - eval_price, 2)
+                    pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
+                if pnl_rs > 0:
+                    wins += 1
+                else:
+                    losses += 1
             else:
-                pnl_rs = round(entry - curr_price, 2)
-                pnl_pct = round(((entry - curr_price) / entry) * 100, 2) if entry else 0.0
-                if curr_price <= t2:
-                    auto_status = "🎯 Target 2 Hit (Win)"
-                    wins += 1
-                elif curr_price <= t1:
-                    auto_status = "🎯 Target 1 Hit (Win)"
-                    wins += 1
-                elif curr_price >= sl:
-                    auto_status = "🛑 Stop-Loss Hit (Loss)"
-                    losses += 1
+                eval_price = live_price
+                if side == "BUY":
+                    if live_price > peak_price:
+                        peak_price = live_price
+                    # Activate breakeven + trailing SL once Target 1 is hit
+                    if live_price >= t1:
+                        trailing_active = True
+                        sl = max(sl, entry)
+                    if trailing_active:
+                        trailed_sl = round(peak_price * 0.985, 2)
+                        sl = max(sl, trailed_sl)
+
+                    if live_price >= t2:
+                        auto_status = "🎯 Target 2 Hit (Booked)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        eval_price = live_price
+                        wins += 1
+                    elif live_price <= sl:
+                        if trailing_active and sl >= entry:
+                            auto_status = "🔒 Trailed SL Hit (Booked)"
+                            wins += 1
+                        else:
+                            auto_status = "🛑 Stop-Loss Hit (Loss)"
+                            losses += 1
+                        t["Exit_Price"] = round(sl, 2)
+                        eval_price = sl
+                    else:
+                        auto_status = (
+                            "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
+                        )
+                        open_count += 1
+
+                    pnl_rs = round(eval_price - entry, 2)
+                    pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
                 else:
-                    auto_status = "🟡 Open"
-                    open_count += 1
+                    if live_price < peak_price:
+                        peak_price = live_price
+                    # Activate breakeven + trailing SL once Target 1 is hit
+                    if live_price <= t1:
+                        trailing_active = True
+                        sl = min(sl, entry)
+                    if trailing_active:
+                        trailed_sl = round(peak_price * 1.015, 2)
+                        sl = min(sl, trailed_sl)
+
+                    if live_price <= t2:
+                        auto_status = "🎯 Target 2 Hit (Booked)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        eval_price = live_price
+                        wins += 1
+                    elif live_price >= sl:
+                        if trailing_active and sl <= entry:
+                            auto_status = "🔒 Trailed SL Hit (Booked)"
+                            wins += 1
+                        else:
+                            auto_status = "🛑 Stop-Loss Hit (Loss)"
+                            losses += 1
+                        t["Exit_Price"] = round(sl, 2)
+                        eval_price = sl
+                    else:
+                        auto_status = (
+                            "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
+                        )
+                        open_count += 1
+
+                    pnl_rs = round(entry - eval_price, 2)
+                    pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
+
+                # Persist updated trailing SL, Peak, and Status in session state
+                t["Stop_Loss"] = round(sl, 2)
+                t["Peak_Price"] = round(peak_price, 2)
+                t["Trailing_Active"] = trailing_active
+                t["Status"] = auto_status
 
             total_pnl_rs += pnl_rs
             total_pnl_pct += pnl_pct
@@ -755,15 +827,16 @@ with tab_paper:
                 {
                     "#": i + 1,
                     "Date": t["Date"],
-                    "Bias": t.get("Market_Bias", "-"),
                     "Symbol": sym,
                     "Side": side,
                     "Option": t.get("Option", "-"),
                     "Entry": entry,
-                    "Live_LTP": curr_price,
-                    "Stop_Loss": sl,
+                    "Live_LTP": live_price,
+                    "Peak": peak_price,
+                    "Stop_Loss": round(sl, 2),
                     "Target_1": t1,
                     "Target_2": t2,
+                    "Exit": float(t["Exit_Price"]) if t.get("Exit_Price") is not None and pd.notna(t.get("Exit_Price")) else None,
                     "P&L_₹": pnl_rs,
                     "P&L_%": pnl_pct,
                     "Status": auto_status,
@@ -784,15 +857,16 @@ with tab_paper:
         summary_row = {
             "#": "—",
             "Date": "SUMMARY",
-            "Bias": f"{len(rows)} Trades",
             "Symbol": "TOTAL",
             "Side": f"{open_count} Open",
             "Option": f"{wins}W / {losses}L",
             "Entry": None,
             "Live_LTP": None,
+            "Peak": None,
             "Stop_Loss": None,
             "Target_1": None,
             "Target_2": None,
+            "Exit": None,
             "P&L_₹": round(total_pnl_rs, 2),
             "P&L_%": round(total_pnl_pct, 2),
             "Status": f"Win Rate: {win_rate}%",
@@ -804,9 +878,11 @@ with tab_paper:
             {
                 "Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "Live_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Peak": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "Stop_Loss": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "Target_1": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "Target_2": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Exit": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
                 "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
             }
