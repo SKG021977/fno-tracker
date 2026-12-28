@@ -133,6 +133,8 @@ def load_upstox_symbol_map():
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_upstox_quote(instrument_key: str, token: str):
+    """Fetches live LTP and % change from Upstox v2 Full Market Quote API.
+    Prioritizes net_change over ohlc.close to avoid 0% during live market hours."""
     if not token or not instrument_key:
         return None, None
     url = "https://api.upstox.com/v2/market-quote/quotes"
@@ -141,7 +143,9 @@ def fetch_upstox_quote(instrument_key: str, token: str):
         "Authorization": f"Bearer {token}",
     }
     try:
-        resp = requests.get(url, headers=headers, params={"instrument_key": instrument_key}, timeout=10)
+        resp = requests.get(
+            url, headers=headers, params={"instrument_key": instrument_key}, timeout=10
+        )
         if resp.status_code != 200:
             return None, None
         payload = resp.json().get("data", {})
@@ -155,10 +159,10 @@ def fetch_upstox_quote(instrument_key: str, token: str):
         if ltp is None:
             return None, None
         ltp = float(ltp)
-        if prev_close and float(prev_close) > 0:
-            pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
-        elif net_chg is not None and (ltp - float(net_chg)) != 0:
+        if net_chg is not None and float(net_chg) != 0 and (ltp - float(net_chg)) != 0:
             pct = round((float(net_chg) / (ltp - float(net_chg))) * 100, 2)
+        elif prev_close and float(prev_close) > 0:
+            pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
         else:
             pct = 0.0
         return round(ltp, 2), pct
@@ -277,23 +281,39 @@ def enrich_with_live(plan_df: pd.DataFrame, side: str, sym_map: dict, token: str
 
 
 def log_paper_trade(row: dict, side: str, market_bias: str):
-    """Adds a trade to the in-session 1-week paper log."""
-    entry_price = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
+    """Logs a paper trade and calculates Stop-Loss, Target 1, and Target 2
+    dynamically from the actual logged Entry_Price so risk/reward is always valid."""
+    raw_entry = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
+    entry_price = round(float(raw_entry), 2)
+
+    if side == "BUY":
+        sl = round(entry_price * 0.985, 2)
+        t1 = round(entry_price * 1.030, 2)
+        t2 = round(entry_price * 1.048, 2)
+    else:
+        sl = round(entry_price * 1.015, 2)
+        t1 = round(entry_price * 0.970, 2)
+        t2 = round(entry_price * 0.952, 2)
+
     trade = {
         "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "Market_Bias": market_bias,
         "Symbol": row["Symbol"],
         "Side": side,
         "Option": row.get("Suggested_Option", "-"),
-        "Entry_Price": float(entry_price),
-        "Stop_Loss": float(row["Stop_Loss"]),
-        "Target_1": float(row["Target_1"]),
+        "Entry_Price": entry_price,
+        "Stop_Loss": sl,
+        "Target_1": t1,
+        "Target_2": t2,
         "Status": "Open",
         "Exit_Price": None,
         "Notes": "",
     }
     st.session_state.paper_trades.append(trade)
-    st.toast(f"Logged Paper {side}: {row['Symbol']} @ {entry_price}", icon="📝")
+    st.toast(
+        f"Logged Paper {side}: {row['Symbol']} @ ₹{entry_price:,.2f} (SL: ₹{sl:,.2f} | T1: ₹{t1:,.2f})",
+        icon="📝",
+    )
 
 
 def suggest_strike(price: float) -> float:
@@ -429,6 +449,16 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
         "Chg_OI",
     ]
     return merged[cols].sort_values("Turnover_Cr", ascending=False).reset_index(drop=True)
+
+
+def highlight_pnl(val):
+    if pd.isna(val) or not isinstance(val, (int, float)):
+        return ""
+    if val > 0:
+        return "color: #00C853; font-weight: 600;"
+    elif val < 0:
+        return "color: #D50000; font-weight: 600;"
+    return ""
 
 
 # ---------------- UI ----------------
@@ -632,8 +662,8 @@ with tab_plans:
 with tab_paper:
     st.subheader("📝 1-Week Paper Trade Review Log")
     st.caption(
-        "No real money is used here. Log dummy trades from the Smart Trade Plans tab, "
-        "track live P&L %, and export your CSV at the end of each day so you can reload it anytime."
+        "No real money is used here. Log dummy trades from Smart Trade Plans, "
+        "track live trade-wise P&L (₹ and %), and export your CSV at market close each day."
     )
 
     col_up, col_clear = st.columns([3, 1])
@@ -668,6 +698,8 @@ with tab_paper:
         rows = []
         wins = 0
         losses = 0
+        open_count = 0
+        total_pnl_rs = 0.0
         total_pnl_pct = 0.0
 
         for i, t in enumerate(st.session_state.paper_trades):
@@ -676,12 +708,23 @@ with tab_paper:
             entry = float(t["Entry_Price"])
             sl = float(t["Stop_Loss"])
             t1 = float(t["Target_1"])
+            t2_raw = t.get("Target_2")
+            t2 = (
+                float(t2_raw)
+                if t2_raw is not None and pd.notna(t2_raw)
+                else (round(entry * 1.048, 2) if side == "BUY" else round(entry * 0.952, 2))
+            )
+
             ltp, _, src = get_live_quote_smart(sym, sym_map, UPSTOX_TOKEN)
             curr_price = ltp if ltp is not None else entry
 
             if side == "BUY":
+                pnl_rs = round(curr_price - entry, 2)
                 pnl_pct = round(((curr_price - entry) / entry) * 100, 2) if entry else 0.0
-                if curr_price >= t1:
+                if curr_price >= t2:
+                    auto_status = "🎯 Target 2 Hit (Win)"
+                    wins += 1
+                elif curr_price >= t1:
                     auto_status = "🎯 Target 1 Hit (Win)"
                     wins += 1
                 elif curr_price <= sl:
@@ -689,9 +732,14 @@ with tab_paper:
                     losses += 1
                 else:
                     auto_status = "🟡 Open"
+                    open_count += 1
             else:
+                pnl_rs = round(entry - curr_price, 2)
                 pnl_pct = round(((entry - curr_price) / entry) * 100, 2) if entry else 0.0
-                if curr_price <= t1:
+                if curr_price <= t2:
+                    auto_status = "🎯 Target 2 Hit (Win)"
+                    wins += 1
+                elif curr_price <= t1:
                     auto_status = "🎯 Target 1 Hit (Win)"
                     wins += 1
                 elif curr_price >= sl:
@@ -699,7 +747,9 @@ with tab_paper:
                     losses += 1
                 else:
                     auto_status = "🟡 Open"
+                    open_count += 1
 
+            total_pnl_rs += pnl_rs
             total_pnl_pct += pnl_pct
             rows.append(
                 {
@@ -713,6 +763,8 @@ with tab_paper:
                     "Live_LTP": curr_price,
                     "Stop_Loss": sl,
                     "Target_1": t1,
+                    "Target_2": t2,
+                    "P&L_₹": pnl_rs,
                     "P&L_%": pnl_pct,
                     "Status": auto_status,
                     "Feed": src,
@@ -722,111 +774,40 @@ with tab_paper:
         closed_count = wins + losses
         win_rate = round((wins / closed_count) * 100, 1) if closed_count > 0 else 0.0
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Total Logged Trades", len(rows))
-        m2.metric("Wins / Losses", f"{wins} / {losses}")
-        m3.metric("Win Rate (Closed)", f"{win_rate}%")
-        m4.metric("Total Simulated P&L %", f"{total_pnl_pct:+.2f}%")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Logged", len(rows))
+        m2.metric("Open / Closed", f"{open_count} / {closed_count}")
+        m3.metric("Wins / Losses", f"{wins} / {losses}")
+        m4.metric("Win Rate (Closed)", f"{win_rate}%")
+        m5.metric("Net P&L (₹ / %)", f"₹{total_pnl_rs:+,.2f} ({total_pnl_pct:+.2f}%)")
 
-        paper_df = pd.DataFrame(rows)
-        st.dataframe(paper_df, use_container_width=True, hide_index=True)
+        # Add Summary / Total Row at the bottom of the trade-wise table
+        summary_row = {
+            "#": "—",
+            "Date": "SUMMARY",
+            "Bias": f"{len(rows)} Trades",
+            "Symbol": "TOTAL",
+            "Side": f"{open_count} Open",
+            "Option": f"{wins}W / {losses}L",
+            "Entry": None,
+            "Live_LTP": None,
+            "Stop_Loss": None,
+            "Target_1": None,
+            "Target_2": None,
+            "P&L_₹": round(total_pnl_rs, 2),
+            "P&L_%": round(total_pnl_pct, 2),
+            "Status": f"Win Rate: {win_rate}%",
+            "Feed": "—",
+        }
+        paper_df = pd.DataFrame(rows + [summary_row])
 
-        export_df = pd.DataFrame(st.session_state.paper_trades)
-        st.download_button(
-            "⬇️ Export Paper Log CSV (Backup for Next Day)",
-            export_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"fno_paper_log_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv",
-        )
-
-with tab_scanner:
-    if df_full.empty:
-        st.warning("No F&O Bhavcopy available.")
-    else:
-        effective_min_deliv = max(min_delivery, 50) if high_delivery_only else min_delivery
-        filtered = df_full[
-            df_full["Buildup"].isin(buildup_filter)
-            & (df_full["DELIV_PER"] >= effective_min_deliv)
-            & (df_full["OI_Chg_%"].abs() >= min_oi_chg)
-        ]
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Long Buildup", int((df_full["Buildup"] == "Long Buildup").sum()))
-        c2.metric("Short Buildup", int((df_full["Buildup"] == "Short Buildup").sum()))
-        c3.metric("Short Covering", int((df_full["Buildup"] == "Short Covering").sum()))
-        c4.metric("Long Unwinding", int((df_full["Buildup"] == "Long Unwinding").sum()))
-
-        search_text = st.text_input(
-            "🔎 Search Stock Symbol (e.g., RELIANCE, HDFC, TATASTEEL, BEL)",
-            value="",
-        ).strip().upper()
-
-        if search_text:
-            filtered = filtered[filtered["Symbol"].str.contains(search_text, case=False, na=False)]
-
-        st.subheader(f"Filtered F&O Stocks ({len(filtered)} stocks found)")
-        st.dataframe(filtered, use_container_width=True, height=420)
-
-        csv_data = filtered.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "⬇️ Download Filtered CSV",
-            csv_data,
-            file_name=f"fno_institutional_{effective_date.strftime('%Y%m%d')}.csv",
-            mime="text/csv",
-        )
-
-        st.subheader("Price % vs OI Change % (Institutional Footprint Map)")
-        if not filtered.empty:
-            fig = px.scatter(
-                filtered,
-                x="OI_Chg_%",
-                y="Price_Chg_%",
-                size="Turnover_Cr",
-                color="Buildup",
-                hover_name="Symbol",
-                hover_data=["DELIV_PER", "Fut_Close", "Suggested_Option"],
-                color_discrete_map={
-                    "Long Buildup": "#00C853",
-                    "Short Buildup": "#D50000",
-                    "Short Covering": "#2962FF",
-                    "Long Unwinding": "#FF6D00",
-                },
-            )
-            fig.add_hline(y=0, line_dash="dash", line_color="gray")
-            fig.add_vline(x=0, line_dash="dash", line_color="gray")
-            st.plotly_chart(fig, use_container_width=True)
-
-with tab_fii:
-    st.subheader(f"Aggregate Participant-Wise Open Interest ({effective_date.strftime('%d-%b-%Y')})")
-    if part_oi is None:
-        st.info("Participant OI CSV not available for this date.")
-    else:
-        st.dataframe(part_oi, use_container_width=True)
-
-with tab_news:
-    st.subheader("Live News & Catalyst Tracker")
-    col_a, col_b = st.columns([2, 1])
-    with col_a:
-        if fo_raw is not None:
-            symbols = sorted(
-                fo_raw[fo_raw["FinInstrmTp"].astype(str).str.strip() == "STF"]["TckrSymb"].unique()
-            )
-        else:
-            symbols = ["RELIANCE", "HDFCBANK", "TATASTEEL", "BEL", "HAL", "ICICIBANK"]
-        chosen_stock = st.selectbox("Select F&O Stock for News", symbols)
-    with col_b:
-        news_mode = st.radio(
-            "Feed Type", ["Selected Stock", "FII / DII / Market News"], horizontal=True
-        )
-
-    query = chosen_stock if news_mode == "Selected Stock" else "FII DII Nifty F&O bulk block deal"
-    with st.spinner(f"Fetching news for {query}..."):
-        articles = fetch_google_news(query, max_items=10)
-
-    if not articles:
-        st.info("No recent news articles returned.")
-    else:
-        for art in articles:
-            with st.container(border=True):
-                st.markdown(f"**[{art['title']}]({art['link']})**")
-                st.caption(f"{art['source']}  •  {art['published']}")
+        styled_df = paper_df.style.map(highlight_pnl, subset=["P&L_₹", "P&L_%"]).format(
+            {
+                "Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Live_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Stop_Loss": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Target_1": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Target_2": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+                "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
+            }
