@@ -301,6 +301,7 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         "Symbol": row["Symbol"],
         "Side": side,
         "Option": row.get("Suggested_Option", "-"),
+        "Expiry_Date": row.get("Expiry_Date", "-"),
         "Entry_Price": entry_price,
         "Stop_Loss": sl,
         "Target_1": t1,
@@ -313,7 +314,7 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
     }
     st.session_state.paper_trades.append(trade)
     st.toast(
-        f"Logged Paper {side}: {row['Symbol']} @ ₹{entry_price:,.2f} (SL: ₹{sl:,.2f} | T1: ₹{t1:,.2f})",
+        f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}) @ ₹{entry_price:,.2f}",
         icon="📝",
     )
 
@@ -356,11 +357,13 @@ def add_trade_levels(row):
     return pd.Series([entry, sl, t1, t2, opt])
 
 
-def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None):
+def process_institutional_data(
+    fo_df: pd.DataFrame, cash_df: pd.DataFrame | None, ref_date: datetime | None = None
+):
     if "FinInstrmTp" in fo_df.columns:
         fut = fo_df[fo_df["FinInstrmTp"].astype(str).str.strip() == "STF"].copy()
     else:
-        return pd.DataFrame()
+        return pd.DataFrame(), False
 
     num_cols = [
         "ClsPric",
@@ -377,9 +380,34 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
     fut["XpryDt"] = pd.to_datetime(fut["XpryDt"], errors="coerce")
     fut = fut.sort_values(["TckrSymb", "XpryDt"])
 
-    near_fut = fut.groupby("TckrSymb", as_index=False).first()[
-        ["TckrSymb", "ClsPric", "PrvsClsgPric"]
-    ]
+    # Auto-roll to next month expiry if more than 20 days of the current month have passed
+    check_dt = ref_date if ref_date is not None else datetime.now()
+    use_next_month = check_dt.day > 20
+
+    if use_next_month:
+        next_month_fut = fut[
+            (fut["XpryDt"].dt.year > check_dt.year)
+            | (
+                (fut["XpryDt"].dt.year == check_dt.year)
+                & (fut["XpryDt"].dt.month > check_dt.month)
+            )
+        ]
+        # Fall back to nearest expiry for any symbol missing a next-month row
+        selected_fut = next_month_fut.groupby("TckrSymb", as_index=False).first()[
+            ["TckrSymb", "XpryDt", "ClsPric", "PrvsClsgPric"]
+        ]
+        fallback_fut = fut.groupby("TckrSymb", as_index=False).first()[
+            ["TckrSymb", "XpryDt", "ClsPric", "PrvsClsgPric"]
+        ]
+        near_fut = pd.concat([selected_fut, fallback_fut], ignore_index=True).drop_duplicates(
+            subset=["TckrSymb"], keep="first"
+        )
+    else:
+        near_fut = fut.groupby("TckrSymb", as_index=False).first()[
+            ["TckrSymb", "XpryDt", "ClsPric", "PrvsClsgPric"]
+        ]
+
+    near_fut["Expiry_Date"] = near_fut["XpryDt"].dt.strftime("%d-%b-%Y").fillna("-")
     near_fut["Price_Chg_%"] = (
         (near_fut["ClsPric"] - near_fut["PrvsClsgPric"])
         / near_fut["PrvsClsgPric"].replace(0, pd.NA)
@@ -447,10 +475,14 @@ def process_institutional_data(fo_df: pd.DataFrame, cash_df: pd.DataFrame | None
         "Target_1",
         "Target_2",
         "Suggested_Option",
+        "Expiry_Date",
         "Total_OI",
         "Chg_OI",
     ]
-    return merged[cols].sort_values("Turnover_Cr", ascending=False).reset_index(drop=True)
+    return (
+        merged[cols].sort_values("Turnover_Cr", ascending=False).reset_index(drop=True),
+        use_next_month,
+    )
 
 
 def highlight_pnl(val):
@@ -594,6 +626,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
                 "Symbol": sym,
                 "Side": side,
                 "Option": t.get("Option", "-"),
+                "Expiry": t.get("Expiry_Date", "-"),
                 "Entry": entry,
                 "Live_LTP": live_price,
                 "Peak": peak_price,
@@ -628,6 +661,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
         "Symbol": "TOTAL",
         "Side": f"{open_count} Open",
         "Option": f"{wins}W / {losses}L",
+        "Expiry": "—",
         "Entry": None,
         "Live_LTP": None,
         "Peak": None,
@@ -677,8 +711,9 @@ def live_paper_trade_fragment(sym_map: dict, token: str):
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses the latest NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
+    "auto-rolls to next month expiry after the 20th of the month, "
     "checks live market direction (Upstox Read-Only API with Yahoo fallback), "
-    "and tracks paper trades with Auto-Trailing Stop-Loss, 60s Auto-Refresh & Locked Profit Booking."
+    "and tracks paper trades with Auto-Trailing SL & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -738,13 +773,24 @@ tab_plans, tab_paper, tab_scanner, tab_fii, tab_news = st.tabs(
 )
 
 df_full = pd.DataFrame()
+rolled_to_next_month = False
 if fo_raw is not None:
-    df_full = process_institutional_data(fo_raw, cash_raw)
+    df_full, rolled_to_next_month = process_institutional_data(
+        fo_raw, cash_raw, ref_date=datetime.now()
+    )
 
 with tab_plans:
     st.subheader(
         f"Top 3 Buy & Top 3 Sell — Based on {effective_date.strftime('%d-%b-%Y')} EOD + Live Check"
     )
+    if rolled_to_next_month and not df_full.empty:
+        sample_exp = df_full["Expiry_Date"].mode().iloc[0]
+        st.caption(
+            f"📅 Day > 20 of current month — **auto-rolled to Next Month Expiry ({sample_exp})**"
+        )
+    elif not df_full.empty:
+        sample_exp = df_full["Expiry_Date"].mode().iloc[0]
+        st.caption(f"📅 Active Expiry Series: **{sample_exp}**")
 
     if ban_symbols:
         st.caption(f"🚫 Auto-excluded from F&O Ban List: {', '.join(sorted(ban_symbols))}")
@@ -812,6 +858,7 @@ with tab_plans:
             "Target_1",
             "Target_2",
             "Suggested_Option",
+            "Expiry_Date",
         ]
         if check_live:
             plan_cols = [
@@ -958,7 +1005,7 @@ with tab_scanner:
                 size="Turnover_Cr",
                 color="Buildup",
                 hover_name="Symbol",
-                hover_data=["DELIV_PER", "Fut_Close", "Suggested_Option"],
+                hover_data=["DELIV_PER", "Fut_Close", "Suggested_Option", "Expiry_Date"],
                 color_discrete_map={
                     "Long Buildup": "#00C853",
                     "Short Buildup": "#D50000",
