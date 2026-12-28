@@ -811,3 +811,4 @@ with tab_paper:
                 "P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
                 "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
             }
+        )
