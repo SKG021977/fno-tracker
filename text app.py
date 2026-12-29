@@ -618,9 +618,10 @@ def render_paper_trade_table(
     token: str,
     protect_on: bool = True,
     protect_pct: float = 1.0,
-    protect_mode: str = "Move SL to Breakeven (Let Ride)",
+    protect_mode: str = "Continuous Trail SL (Follows Profit)",
+    trail_gap_pct: float = 1.0,
 ):
-    """Renders Paper Trade summary cards, Profit Protection (1% trigger), Auto-Trailing SL,
+    """Renders Paper Trade summary cards, Profit Protection (Breakeven / Continuous Trail / Auto-Book),
     Trade Value, live Option Chain P&L, and CSV export."""
     if not st.session_state.paper_trades:
         st.info(
@@ -699,7 +700,6 @@ def render_paper_trade_table(
                 live_gain_pct = ((live_price - entry) / entry) * 100 if entry else 0.0
                 be_triggered = False
 
-                # Profit protection rule (before Target 1)
                 if protect_on and (live_gain_pct >= protect_pct or peak_gain_pct >= protect_pct):
                     if protect_mode == "Auto-Book Profit" and live_gain_pct >= protect_pct:
                         auto_status = f"💰 Profit Booked ({protect_pct:.1f}%+)"
@@ -715,6 +715,11 @@ def render_paper_trade_table(
                         t["Trailing_Active"] = trailing_active
                         t["Status"] = auto_status
                         is_closed = True
+                    elif protect_mode == "Continuous Trail SL (Follows Profit)":
+                        trailing_active = True
+                        be_triggered = True
+                        trailed_sl = round(peak_price * (1 - trail_gap_pct / 100.0), 2)
+                        sl = max(sl, entry, trailed_sl)
                     else:
                         sl = max(sl, entry)
                         be_triggered = True
@@ -723,7 +728,7 @@ def render_paper_trade_table(
                     if live_price >= t1:
                         trailing_active = True
                         sl = max(sl, entry)
-                    if trailing_active:
+                    if trailing_active and protect_mode != "Continuous Trail SL (Follows Profit)":
                         trailed_sl = round(peak_price * 0.985, 2)
                         sl = max(sl, trailed_sl)
 
@@ -749,9 +754,9 @@ def render_paper_trade_table(
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = sl
                     else:
-                        if trailing_active:
+                        if trailing_active and sl > entry:
                             auto_status = "🔄 Open (SL Trailed)"
-                        elif be_triggered:
+                        elif be_triggered or trailing_active:
                             auto_status = "🛡️ Open (SL at Cost)"
                         else:
                             auto_status = "🟡 Open"
@@ -767,7 +772,6 @@ def render_paper_trade_table(
                 live_gain_pct = ((entry - live_price) / entry) * 100 if entry else 0.0
                 be_triggered = False
 
-                # Profit protection rule (before Target 1)
                 if protect_on and (live_gain_pct >= protect_pct or peak_gain_pct >= protect_pct):
                     if protect_mode == "Auto-Book Profit" and live_gain_pct >= protect_pct:
                         auto_status = f"💰 Profit Booked ({protect_pct:.1f}%+)"
@@ -783,6 +787,11 @@ def render_paper_trade_table(
                         t["Trailing_Active"] = trailing_active
                         t["Status"] = auto_status
                         is_closed = True
+                    elif protect_mode == "Continuous Trail SL (Follows Profit)":
+                        trailing_active = True
+                        be_triggered = True
+                        trailed_sl = round(peak_price * (1 + trail_gap_pct / 100.0), 2)
+                        sl = min(sl, entry, trailed_sl)
                     else:
                         sl = min(sl, entry)
                         be_triggered = True
@@ -791,7 +800,7 @@ def render_paper_trade_table(
                     if live_price <= t1:
                         trailing_active = True
                         sl = min(sl, entry)
-                    if trailing_active:
+                    if trailing_active and protect_mode != "Continuous Trail SL (Follows Profit)":
                         trailed_sl = round(peak_price * 1.015, 2)
                         sl = min(sl, trailed_sl)
 
@@ -817,9 +826,9 @@ def render_paper_trade_table(
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = sl
                     else:
-                        if trailing_active:
+                        if trailing_active and sl < entry:
                             auto_status = "🔄 Open (SL Trailed)"
-                        elif be_triggered:
+                        elif be_triggered or trailing_active:
                             auto_status = "🛡️ Open (SL at Cost)"
                         else:
                             auto_status = "🟡 Open"
@@ -942,9 +951,16 @@ def render_paper_trade_table(
 
 @st.fragment(run_every=60)
 def live_paper_trade_fragment(
-    sym_map: dict, token: str, protect_on: bool, protect_pct: float, protect_mode: str
+    sym_map: dict,
+    token: str,
+    protect_on: bool,
+    protect_pct: float,
+    protect_mode: str,
+    trail_gap_pct: float,
 ):
-    render_paper_trade_table(sym_map, token, protect_on, protect_pct, protect_mode)
+    render_paper_trade_table(
+        sym_map, token, protect_on, protect_pct, protect_mode, trail_gap_pct
+    )
 
 
 # ---------------- UI ----------------
@@ -952,7 +968,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
-    "and tracks paper trades with Profit Protection, Auto-Trailing SL & 60s Auto-Refresh."
+    "and tracks paper trades with Continuous Trailing SL, Profit Protection & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -1174,13 +1190,13 @@ with tab_plans:
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log (Profit Protection + Live Option Chain)")
+    st.subheader("📝 1-Week Paper Trade Review Log (Continuous Trailing SL + Live Option Chain)")
     st.caption(
         "Manages Profit Protection (at **+1.0%** default) and SL/Target on the **underlying stock**, "
         "and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
 
-    p1, p2, p3 = st.columns([1.2, 1.4, 2])
+    p1, p2, p3 = st.columns([1.2, 1.4, 1.4])
     with p1:
         protect_on = st.toggle(
             "🛡️ Enable Profit Protection",
@@ -1198,13 +1214,27 @@ with tab_paper:
             disabled=not protect_on,
         )
     with p3:
-        protect_mode = st.radio(
-            "Action at Trigger",
-            ["Move SL to Breakeven (Let Ride)", "Auto-Book Profit"],
-            horizontal=True,
-            key="protect_profit_mode",
+        trail_gap_pct = st.slider(
+            "Trail Gap % Behind Peak",
+            min_value=0.5,
+            max_value=2.5,
+            value=1.0,
+            step=0.25,
+            key="trail_gap_pct",
             disabled=not protect_on,
         )
+
+    protect_mode = st.radio(
+        "Action at Trigger",
+        [
+            "Continuous Trail SL (Follows Profit)",
+            "Move SL to Breakeven (Let Ride)",
+            "Auto-Book Profit",
+        ],
+        horizontal=True,
+        key="protect_profit_mode",
+        disabled=not protect_on,
+    )
 
     auto_refresh_paper = st.toggle(
         "⏱️ Auto-Refresh Every 60 Seconds (Keep This Tab Open)",
@@ -1246,11 +1276,11 @@ with tab_paper:
 
     if auto_refresh_paper:
         live_paper_trade_fragment(
-            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode
+            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode, trail_gap_pct
         )
     else:
         render_paper_trade_table(
-            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode
+            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode, trail_gap_pct
         )
 
 with tab_scanner:
