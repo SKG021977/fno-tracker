@@ -613,8 +613,15 @@ def highlight_pnl(val):
     return ""
 
 
-def render_paper_trade_table(sym_map: dict, token: str):
-    """Renders Paper Trade summary cards, Auto-Trailing SL logic, live Option Chain P&L, and CSV export."""
+def render_paper_trade_table(
+    sym_map: dict,
+    token: str,
+    protect_on: bool = True,
+    protect_pct: float = 1.0,
+    protect_mode: str = "Move SL to Breakeven (Let Ride)",
+):
+    """Renders Paper Trade summary cards, Profit Protection (1% trigger), Auto-Trailing SL,
+    Trade Value, live Option Chain P&L, and CSV export."""
     if not st.session_state.paper_trades:
         st.info(
             "No paper trades logged yet. Go to **🎯 Smart Trade Plans (EOD + Live)** and tap "
@@ -680,78 +687,146 @@ def render_paper_trade_table(sym_map: dict, token: str):
                 pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
             if pnl_rs > 0:
                 wins += 1
-            else:
+            elif pnl_rs < 0:
                 losses += 1
         else:
             eval_price = live_price
             if side == "BUY":
                 if live_price > peak_price:
                     peak_price = live_price
-                if live_price >= t1:
-                    trailing_active = True
-                    sl = max(sl, entry)
-                if trailing_active:
-                    trailed_sl = round(peak_price * 0.985, 2)
-                    sl = max(sl, trailed_sl)
 
-                if live_price >= t2:
-                    auto_status = "🎯 Target 2 Hit (Booked)"
-                    t["Exit_Price"] = round(live_price, 2)
-                    if opt_ltp is not None:
-                        t["Option_Exit"] = round(opt_ltp, 2)
-                    eval_price = live_price
-                    wins += 1
-                elif live_price <= sl:
-                    if trailing_active and sl >= entry:
-                        auto_status = "🔒 Trailed SL Hit (Booked)"
+                peak_gain_pct = ((peak_price - entry) / entry) * 100 if entry else 0.0
+                live_gain_pct = ((live_price - entry) / entry) * 100 if entry else 0.0
+                be_triggered = False
+
+                # Profit protection rule (before Target 1)
+                if protect_on and (live_gain_pct >= protect_pct or peak_gain_pct >= protect_pct):
+                    if protect_mode == "Auto-Book Profit" and live_gain_pct >= protect_pct:
+                        auto_status = f"💰 Profit Booked ({protect_pct:.1f}%+)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = live_price
                         wins += 1
+                        pnl_rs = round(eval_price - entry, 2)
+                        pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
+                        t["Stop_Loss"] = round(sl, 2)
+                        t["Peak_Price"] = round(peak_price, 2)
+                        t["Trailing_Active"] = trailing_active
+                        t["Status"] = auto_status
+                        is_closed = True
                     else:
-                        auto_status = "🛑 Stop-Loss Hit (Loss)"
-                        losses += 1
-                    t["Exit_Price"] = round(sl, 2)
-                    if opt_ltp is not None:
-                        t["Option_Exit"] = round(opt_ltp, 2)
-                    eval_price = sl
-                else:
-                    auto_status = "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
-                    open_count += 1
+                        sl = max(sl, entry)
+                        be_triggered = True
 
-                pnl_rs = round(eval_price - entry, 2)
-                pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
+                if not is_closed:
+                    if live_price >= t1:
+                        trailing_active = True
+                        sl = max(sl, entry)
+                    if trailing_active:
+                        trailed_sl = round(peak_price * 0.985, 2)
+                        sl = max(sl, trailed_sl)
+
+                    if live_price >= t2:
+                        auto_status = "🎯 Target 2 Hit (Booked)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = live_price
+                        wins += 1
+                    elif live_price <= sl:
+                        if trailing_active and sl > entry:
+                            auto_status = "🔒 Trailed SL Hit (Booked)"
+                            wins += 1
+                        elif (be_triggered or trailing_active) and sl == entry:
+                            auto_status = "🛡️ Breakeven SL Hit (Protected)"
+                            wins += 1
+                        else:
+                            auto_status = "🛑 Stop-Loss Hit (Loss)"
+                            losses += 1
+                        t["Exit_Price"] = round(sl, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = sl
+                    else:
+                        if trailing_active:
+                            auto_status = "🔄 Open (SL Trailed)"
+                        elif be_triggered:
+                            auto_status = "🛡️ Open (SL at Cost)"
+                        else:
+                            auto_status = "🟡 Open"
+                        open_count += 1
+
+                    pnl_rs = round(eval_price - entry, 2)
+                    pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
             else:
                 if live_price < peak_price:
                     peak_price = live_price
-                if live_price <= t1:
-                    trailing_active = True
-                    sl = min(sl, entry)
-                if trailing_active:
-                    trailed_sl = round(peak_price * 1.015, 2)
-                    sl = min(sl, trailed_sl)
 
-                if live_price <= t2:
-                    auto_status = "🎯 Target 2 Hit (Booked)"
-                    t["Exit_Price"] = round(live_price, 2)
-                    if opt_ltp is not None:
-                        t["Option_Exit"] = round(opt_ltp, 2)
-                    eval_price = live_price
-                    wins += 1
-                elif live_price >= sl:
-                    if trailing_active and sl <= entry:
-                        auto_status = "🔒 Trailed SL Hit (Booked)"
+                peak_gain_pct = ((entry - peak_price) / entry) * 100 if entry else 0.0
+                live_gain_pct = ((entry - live_price) / entry) * 100 if entry else 0.0
+                be_triggered = False
+
+                # Profit protection rule (before Target 1)
+                if protect_on and (live_gain_pct >= protect_pct or peak_gain_pct >= protect_pct):
+                    if protect_mode == "Auto-Book Profit" and live_gain_pct >= protect_pct:
+                        auto_status = f"💰 Profit Booked ({protect_pct:.1f}%+)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = live_price
                         wins += 1
+                        pnl_rs = round(entry - eval_price, 2)
+                        pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
+                        t["Stop_Loss"] = round(sl, 2)
+                        t["Peak_Price"] = round(peak_price, 2)
+                        t["Trailing_Active"] = trailing_active
+                        t["Status"] = auto_status
+                        is_closed = True
                     else:
-                        auto_status = "🛑 Stop-Loss Hit (Loss)"
-                        losses += 1
-                    t["Exit_Price"] = round(sl, 2)
-                    if opt_ltp is not None:
-                        t["Option_Exit"] = round(opt_ltp, 2)
-                    eval_price = sl
-                else:
-                    auto_status = "🔄 Open (SL Trailed)" if trailing_active else "🟡 Open"
-                    open_count += 1
+                        sl = min(sl, entry)
+                        be_triggered = True
 
-                pnl_rs = round(entry - eval_price, 2)
-                pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
+                if not is_closed:
+                    if live_price <= t1:
+                        trailing_active = True
+                        sl = min(sl, entry)
+                    if trailing_active:
+                        trailed_sl = round(peak_price * 1.015, 2)
+                        sl = min(sl, trailed_sl)
+
+                    if live_price <= t2:
+                        auto_status = "🎯 Target 2 Hit (Booked)"
+                        t["Exit_Price"] = round(live_price, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = live_price
+                        wins += 1
+                    elif live_price >= sl:
+                        if trailing_active and sl < entry:
+                            auto_status = "🔒 Trailed SL Hit (Booked)"
+                            wins += 1
+                        elif (be_triggered or trailing_active) and sl == entry:
+                            auto_status = "🛡️ Breakeven SL Hit (Protected)"
+                            wins += 1
+                        else:
+                            auto_status = "🛑 Stop-Loss Hit (Loss)"
+                            losses += 1
+                        t["Exit_Price"] = round(sl, 2)
+                        if opt_ltp is not None:
+                            t["Option_Exit"] = round(opt_ltp, 2)
+                        eval_price = sl
+                    else:
+                        if trailing_active:
+                            auto_status = "🔄 Open (SL Trailed)"
+                        elif be_triggered:
+                            auto_status = "🛡️ Open (SL at Cost)"
+                        else:
+                            auto_status = "🟡 Open"
+                        open_count += 1
+
+                    pnl_rs = round(entry - eval_price, 2)
+                    pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
 
             t["Stop_Loss"] = round(sl, 2)
             t["Peak_Price"] = round(peak_price, 2)
@@ -866,8 +941,10 @@ def render_paper_trade_table(sym_map: dict, token: str):
 
 
 @st.fragment(run_every=60)
-def live_paper_trade_fragment(sym_map: dict, token: str):
-    render_paper_trade_table(sym_map, token)
+def live_paper_trade_fragment(
+    sym_map: dict, token: str, protect_on: bool, protect_pct: float, protect_mode: str
+):
+    render_paper_trade_table(sym_map, token, protect_on, protect_pct, protect_mode)
 
 
 # ---------------- UI ----------------
@@ -875,7 +952,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
-    "and tracks paper trades with Auto-Trailing SL & 60s Auto-Refresh."
+    "and tracks paper trades with Profit Protection, Auto-Trailing SL & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -1097,11 +1174,37 @@ with tab_plans:
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log (Live Option Chain + Auto-Trailing SL)")
+    st.subheader("📝 1-Week Paper Trade Review Log (Profit Protection + Live Option Chain)")
     st.caption(
-        "Manages SL/Target on the **underlying stock** (SL moves to Cost at Target 1, trails 1.5% behind Peak) "
+        "Manages Profit Protection (at **+1.0%** default) and SL/Target on the **underlying stock**, "
         "and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
+
+    p1, p2, p3 = st.columns([1.2, 1.4, 2])
+    with p1:
+        protect_on = st.toggle(
+            "🛡️ Enable Profit Protection",
+            value=True,
+            key="protect_profit_on",
+        )
+    with p2:
+        protect_pct = st.slider(
+            "Trigger Profit %",
+            min_value=0.5,
+            max_value=3.0,
+            value=1.0,
+            step=0.25,
+            key="protect_profit_pct",
+            disabled=not protect_on,
+        )
+    with p3:
+        protect_mode = st.radio(
+            "Action at Trigger",
+            ["Move SL to Breakeven (Let Ride)", "Auto-Book Profit"],
+            horizontal=True,
+            key="protect_profit_mode",
+            disabled=not protect_on,
+        )
 
     auto_refresh_paper = st.toggle(
         "⏱️ Auto-Refresh Every 60 Seconds (Keep This Tab Open)",
@@ -1133,9 +1236,13 @@ with tab_paper:
             st.rerun()
 
     if auto_refresh_paper:
-        live_paper_trade_fragment(sym_map, UPSTOX_TOKEN)
+        live_paper_trade_fragment(
+            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode
+        )
     else:
-        render_paper_trade_table(sym_map, UPSTOX_TOKEN)
+        render_paper_trade_table(
+            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode
+        )
 
 with tab_scanner:
     if df_full.empty:
