@@ -203,7 +203,6 @@ def fetch_upstox_option_chain(
         if not rows:
             return None, None, None, None
 
-        # Pick exact strike match or closest available strike
         best_row = min(
             rows,
             key=lambda r: abs(float(r.get("strike_price", 0)) - float(target_strike)),
@@ -436,6 +435,7 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
         f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}) @ ₹{entry_price:,.2f}{opt_msg}",
         icon="📝",
     )
+    st.rerun()
 
 
 def suggest_strike(price: float) -> float:
@@ -656,7 +656,6 @@ def render_paper_trade_table(sym_map: dict, token: str):
         ltp, _, src = get_live_quote_smart(sym, sym_map, token)
         live_price = ltp if ltp is not None else entry
 
-        # Live Option Chain LTP (if Option_Key was captured at entry)
         opt_key = t.get("Option_Key")
         opt_entry_raw = t.get("Option_Entry")
         opt_exit_raw = t.get("Option_Exit")
@@ -920,10 +919,11 @@ if fo_raw is not None and effective_date.date() != selected_date:
         f"Automatically loaded the latest available trading day: **{effective_date.strftime('%d-%b-%Y')}**."
     )
 
+paper_count = len(st.session_state.paper_trades)
 tab_plans, tab_paper, tab_scanner, tab_fii, tab_news = st.tabs(
     [
         "🎯 Smart Trade Plans (EOD + Live)",
-        "📝 Paper Trade (1-Week Review)",
+        f"📝 Paper Trade ({paper_count})",
         "🔍 F&O Stock Scanner",
         "🏦 FII / DII / Pro OI",
         "📰 Live Stock & Market News",
@@ -1084,7 +1084,7 @@ with tab_plans:
             show_buy_block(is_primary=False)
 
         st.info(
-            "Tap any **📝 Paper BUY / SELL** button above to log the trade—including its live **Option Premium (`Opt_Entry`)** and **Lot Size**—into your **Paper Trade (1-Week Review)** tab."
+            "Tap any **📝 Paper BUY / SELL** button above to log the trade—including its live **Option Premium (`Opt_Entry`)** and **Lot Size**—into your **Paper Trade** tab."
         )
 
 with tab_paper:
