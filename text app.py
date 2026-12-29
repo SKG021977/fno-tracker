@@ -629,6 +629,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
     total_pnl_rs = 0.0
     total_pnl_pct = 0.0
     total_opt_pnl_rs = 0.0
+    total_trade_val_rs = 0.0
     has_any_opt = False
 
     for i, t in enumerate(st.session_state.paper_trades):
@@ -757,6 +758,11 @@ def render_paper_trade_table(sym_map: dict, token: str):
             t["Trailing_Active"] = trailing_active
             t["Status"] = auto_status
 
+        trade_val_rs = None
+        if opt_entry is not None:
+            trade_val_rs = round(opt_entry * lot_size, 2)
+            total_trade_val_rs += trade_val_rs
+
         opt_pnl_rs = None
         if opt_entry is not None and opt_ltp is not None:
             opt_pnl_rs = round((opt_ltp - opt_entry) * lot_size, 2)
@@ -774,6 +780,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
                 "Expiry": t.get("Expiry_Date", "-"),
                 "Lot": lot_size,
                 "Opt_Entry": opt_entry,
+                "Trade_Value_₹": trade_val_rs,
                 "Opt_LTP": opt_ltp,
                 "Opt_P&L_₹": opt_pnl_rs,
                 "Entry": entry,
@@ -810,6 +817,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
         "Expiry": "—",
         "Lot": None,
         "Opt_Entry": None,
+        "Trade_Value_₹": round(total_trade_val_rs, 2) if has_any_opt else None,
         "Opt_LTP": None,
         "Opt_P&L_₹": round(total_opt_pnl_rs, 2) if has_any_opt else None,
         "Entry": None,
@@ -831,6 +839,7 @@ def render_paper_trade_table(sym_map: dict, token: str):
         {
             "Lot": lambda x: f"{int(x)}" if pd.notna(x) else "—",
             "Opt_Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Trade_Value_₹": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Opt_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Opt_P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
             "Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
