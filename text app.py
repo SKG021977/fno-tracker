@@ -1222,9 +1222,18 @@ with tab_paper:
         if uploaded_csv is not None and st.button("Load CSV into Log"):
             try:
                 loaded_df = pd.read_csv(uploaded_csv)
-                st.session_state.paper_trades = loaded_df.to_dict(orient="records")
-                st.success(f"Loaded {len(st.session_state.paper_trades)} trades from CSV.")
-                st.rerun()
+                loaded_df.columns = loaded_df.columns.str.strip()
+                required_cols = {"Symbol", "Side", "Entry_Price", "Stop_Loss", "Target_1"}
+                missing = required_cols - set(loaded_df.columns)
+                if missing:
+                    st.error(
+                        f"Wrong CSV format — missing columns: {', '.join(sorted(missing))}. "
+                        "Please upload an exported fno_paper_log_*.csv file."
+                    )
+                else:
+                    st.session_state.paper_trades = loaded_df.to_dict(orient="records")
+                    st.success(f"Loaded {len(st.session_state.paper_trades)} trades from CSV.")
+                    st.rerun()
             except Exception as e:
                 st.error(f"Could not read CSV: {e}")
 
