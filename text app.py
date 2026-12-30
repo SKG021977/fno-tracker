@@ -623,6 +623,28 @@ def highlight_pnl(val):
     return ""
 
 
+def square_off_single_trade(idx: int, sym_map: dict, token: str):
+    """Manually closes one specific trade at its current live spot and option price."""
+    if idx < 0 or idx >= len(st.session_state.paper_trades):
+        return False
+    t = st.session_state.paper_trades[idx]
+    exit_raw = t.get("Exit_Price")
+    if exit_raw is not None and pd.notna(exit_raw):
+        return False
+    sym = t["Symbol"]
+    ltp, _, _ = get_live_quote_smart(sym, sym_map, token)
+    exit_price = ltp if ltp is not None else float(t["Entry_Price"])
+    opt_key = t.get("Option_Key")
+    opt_ltp = None
+    if token and opt_key:
+        opt_ltp, _ = fetch_upstox_quote(str(opt_key), token)
+    t["Exit_Price"] = round(exit_price, 2)
+    if opt_ltp is not None:
+        t["Option_Exit"] = round(opt_ltp, 2)
+    t["Status"] = "⏹️ Manual Exit"
+    return True
+
+
 def square_off_trades(sym_map: dict, token: str, mode: str, market_bias: str):
     closed_cnt = 0
     for t in st.session_state.paper_trades:
@@ -684,6 +706,7 @@ def render_paper_trade_table(
         )
 
     rows = []
+    open_indices = []
     wins = 0
     losses = 0
     open_count = 0
@@ -812,6 +835,7 @@ def render_paper_trade_table(
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = live_price
                         wins += 1
+                        is_closed = True
                     elif live_price <= sl:
                         if trailing_active and sl > entry:
                             auto_status = "🔒 Trailed SL Hit (Booked)"
@@ -826,6 +850,7 @@ def render_paper_trade_table(
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = sl
+                        is_closed = True
                     else:
                         if trailing_active and sl > entry:
                             auto_status = "🔄 Open (SL Trailed)"
@@ -834,6 +859,7 @@ def render_paper_trade_table(
                         else:
                             auto_status = "🟡 Open"
                         open_count += 1
+                        open_indices.append(i)
 
                     pnl_rs = round(eval_price - entry, 2)
                     pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
@@ -884,6 +910,7 @@ def render_paper_trade_table(
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = live_price
                         wins += 1
+                        is_closed = True
                     elif live_price >= sl:
                         if trailing_active and sl < entry:
                             auto_status = "🔒 Trailed SL Hit (Booked)"
@@ -898,6 +925,7 @@ def render_paper_trade_table(
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
                         eval_price = sl
+                        is_closed = True
                     else:
                         if trailing_active and sl < entry:
                             auto_status = "🔄 Open (SL Trailed)"
@@ -906,6 +934,7 @@ def render_paper_trade_table(
                         else:
                             auto_status = "🟡 Open"
                         open_count += 1
+                        open_indices.append(i)
 
                     pnl_rs = round(entry - eval_price, 2)
                     pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
@@ -1011,6 +1040,29 @@ def render_paper_trade_table(
     )
 
     st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+    # Individual Manual Square-Off Buttons for Each Open Trade
+    if open_indices:
+        st.markdown("**⏹️ Manual Square-Off (Individual Open Trades)**")
+        per_row = 4
+        for start in range(0, len(open_indices), per_row):
+            chunk = open_indices[start : start + per_row]
+            btn_cols = st.columns(per_row)
+            for col_idx, trade_idx in enumerate(chunk):
+                t_obj = st.session_state.paper_trades[trade_idx]
+                lbl = f"⏹️ Exit #{trade_idx + 1} {t_obj['Symbol']}"
+                if btn_cols[col_idx].button(
+                    lbl,
+                    key=f"sqoff_single_{trade_idx}_{t_obj['Symbol']}",
+                    use_container_width=True,
+                ):
+                    if square_off_single_trade(trade_idx, sym_map, token):
+                        st.toast(
+                            f"Squared off #{trade_idx + 1} {t_obj['Symbol']} ({t_obj.get('Option', '-')}).",
+                            icon="⏹️",
+                        )
+                        st.rerun()
+
     st.caption(
         f"Last checked at: **{current_ist.strftime('%I:%M:%S %p IST')}** | "
         f"Live Market Bias: **{market_bias}**"
@@ -1169,7 +1221,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
-    "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
+    "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -1485,7 +1537,7 @@ with tab_paper:
     with col_sq:
         st.write("")
         st.write("")
-        if st.button("⏹️ Manual Square-Off"):
+        if st.button("⏹️ Square-Off All"):
             m_bias, _, _, _ = get_market_bias(sym_map, UPSTOX_TOKEN)
             cnt = square_off_trades(sym_map, UPSTOX_TOKEN, eod_sqoff_mode, m_bias)
             st.toast(f"Squared off {cnt} trade(s) ({eod_sqoff_mode}).", icon="🕒")
