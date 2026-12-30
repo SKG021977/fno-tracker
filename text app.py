@@ -531,6 +531,57 @@ def rank_live_top_3(
     return enrich_with_live(top3, side, sym_map, lot_map, token)
 
 
+def get_sector_rotation_picks(
+    full_clean_df: pd.DataFrame,
+    sym_map: dict,
+    lot_map: dict,
+    token: str,
+):
+    """Finds today's strongest & weakest sectors via Upstox batch quotes and picks 1 BUY + 1 SELL."""
+    all_syms = sorted({sym for syms in SECTOR_MAP.values() for sym in syms})
+    keys = [sym_map.get(s.upper()) for s in all_syms if sym_map.get(s.upper())]
+    batch = fetch_upstox_quotes_batch(tuple(dict.fromkeys(keys)), token) if token else {}
+
+    sector_scores = []
+    for sec_name, syms in SECTOR_MAP.items():
+        pcts = []
+        for s in syms:
+            ikey = sym_map.get(s.upper())
+            q = batch.get(ikey) if ikey else None
+            if q and q.get("pct") is not None:
+                pcts.append(q["pct"])
+        if pcts:
+            sector_scores.append((sec_name, round(sum(pcts) / len(pcts), 2)))
+
+    if not sector_scores:
+        return None, None, pd.DataFrame(), pd.DataFrame()
+
+    sector_scores.sort(key=lambda x: x[1], reverse=True)
+    top_sector, top_pct = sector_scores[0]
+    weak_sector, weak_pct = sector_scores[-1]
+
+    top_buy_pool = full_clean_df[
+        (full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector]))
+        & (full_clean_df["Buildup"] == "Long Buildup")
+    ]
+    weak_sell_pool = full_clean_df[
+        (full_clean_df["Symbol"].isin(SECTOR_MAP[weak_sector]))
+        & (full_clean_df["Buildup"] == "Short Buildup")
+    ]
+
+    best_buy = (
+        rank_live_top_3(top_buy_pool, "BUY", sym_map, lot_map, token, aligned_only=True).head(1)
+        if not top_buy_pool.empty
+        else pd.DataFrame()
+    )
+    best_sell = (
+        rank_live_top_3(weak_sell_pool, "SELL", sym_map, lot_map, token, aligned_only=True).head(1)
+        if not weak_sell_pool.empty
+        else pd.DataFrame()
+    )
+    return (top_sector, top_pct), (weak_sector, weak_pct), best_buy, best_sell
+
+
 def log_paper_trade(row: dict, side: str, market_bias: str):
     raw_entry = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
     entry_price = round(float(raw_entry), 2)
@@ -1231,6 +1282,7 @@ def live_paper_trade_fragment(
 
 def render_smart_plans(
     clean_df: pd.DataFrame,
+    full_clean_df: pd.DataFrame,
     sym_map: dict,
     lot_map: dict,
     token: str,
@@ -1274,6 +1326,39 @@ def render_smart_plans(
                 )
                 + f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Market lacks clear momentum (±0.25% threshold)."
             )
+
+        # Sector Rotation Spotlight (always scans all sectors in SECTOR_MAP)
+        top_sec, weak_sec, rot_buy, rot_sell = get_sector_rotation_picks(
+            full_clean_df, sym_map, lot_map, token
+        )
+        if top_sec and weak_sec:
+            st.markdown("#### 🔁 Sector Rotation Spotlight (1 Strongest BUY + 1 Weakest SELL)")
+            r_col1, r_col2 = st.columns(2)
+            with r_col1:
+                st.success(f"**Strongest Sector:** {top_sec[0]} ({top_sec[1]:+.2f}%)")
+                if not rot_buy.empty:
+                    b = rot_buy.iloc[0]
+                    st.write(
+                        f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — "
+                        f"LTP ₹{b['Live_LTP']:,.2f} ({b['Live_Chg_%']:+.2f}%) | OI {b['OI_Chg_%']:+.2f}%"
+                    )
+                    if st.button(f"📝 Paper BUY {b['Symbol']}", key=f"rot_buy_{b['Symbol']}"):
+                        log_paper_trade(b.to_dict(), "BUY", market_mode)
+                else:
+                    st.caption("No Long Buildup stock in this sector clears your filters right now.")
+
+            with r_col2:
+                st.error(f"**Weakest Sector:** {weak_sec[0]} ({weak_sec[1]:+.2f}%)")
+                if not rot_sell.empty:
+                    s = rot_sell.iloc[0]
+                    st.write(
+                        f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — "
+                        f"LTP ₹{s['Live_LTP']:,.2f} ({s['Live_Chg_%']:+.2f}%) | OI {s['OI_Chg_%']:+.2f}%"
+                    )
+                    if st.button(f"📝 Paper SELL {s['Symbol']}", key=f"rot_sell_{s['Symbol']}"):
+                        log_paper_trade(s.to_dict(), "SELL", market_mode)
+                else:
+                    st.caption("No Short Buildup stock in this sector clears your filters right now.")
 
     def pick_top_pool(buildup_type: str, n: int = 10):
         sub = clean_df[
@@ -1386,6 +1471,7 @@ def render_smart_plans(
 @st.fragment(run_every=60)
 def live_smart_plans_fragment(
     clean_df: pd.DataFrame,
+    full_clean_df: pd.DataFrame,
     sym_map: dict,
     lot_map: dict,
     token: str,
@@ -1394,7 +1480,7 @@ def live_smart_plans_fragment(
     market_mode: str,
 ):
     render_smart_plans(
-        clean_df, sym_map, lot_map, token, check_live, aligned_only, market_mode
+        clean_df, full_clean_df, sym_map, lot_map, token, check_live, aligned_only, market_mode
     )
 
 
@@ -1517,7 +1603,7 @@ def render_gtt_order_sheet(
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 using Upstox price & volume, "
+    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
     "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
 )
 
@@ -1610,15 +1696,16 @@ with tab_plans:
     if df_full.empty:
         st.warning("No F&O Bhavcopy found in the last 7 days.")
     else:
-        clean = df_full[
+        full_clean = df_full[
             (df_full["Price_Chg_%"].abs() <= 15)
             & (df_full["OI_Chg_%"] <= 100)
             & (df_full["Turnover_Cr"] >= 500)
             & (~df_full["Symbol"].isin(ban_symbols))
         ].copy()
 
+        clean = full_clean.copy()
         selected_sectors = st.multiselect(
-            "Filter by Preferred Sectors (leave empty to scan all F&O stocks)",
+            "Filter Top 3 Tables by Preferred Sectors (leave empty to scan all F&O stocks)",
             options=list(SECTOR_MAP.keys()),
             default=[],
             key="plans_sector_filter",
@@ -1643,11 +1730,25 @@ with tab_plans:
 
         if auto_refresh_plans and check_live:
             live_smart_plans_fragment(
-                clean, sym_map, lot_map, UPSTOX_TOKEN, check_live, aligned_only, "SIDEWAYS"
+                clean,
+                full_clean,
+                sym_map,
+                lot_map,
+                UPSTOX_TOKEN,
+                check_live,
+                aligned_only,
+                "SIDEWAYS",
             )
         else:
             render_smart_plans(
-                clean, sym_map, lot_map, UPSTOX_TOKEN, check_live, aligned_only, "SIDEWAYS"
+                clean,
+                full_clean,
+                sym_map,
+                lot_map,
+                UPSTOX_TOKEN,
+                check_live,
+                aligned_only,
+                "SIDEWAYS",
             )
 
         st.info(
