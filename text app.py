@@ -25,6 +25,17 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
+SECTOR_MAP = {
+    "Metals & Mining": ["TATASTEEL", "VEDL", "HINDALCO", "HINDCOPPER", "JSWSTEEL"],
+    "Oil, Gas & Energy": ["IOC", "HPCL", "BPCL", "NTPC", "ONGC", "COALINDIA"],
+    "Defense & Infra": ["HAL", "BEL", "LT"],
+    "Banking & Finance": ["HDFCBANK", "ICICIBANK", "AXISBANK", "IDFCFIRSTB"],
+    "IT & Tech": ["TCS", "INFY", "TECHM", "WIPRO"],
+    "Auto": ["ASHOKLEY", "M&M", "EICHERMOT"],
+}
+
+MAX_OPEN_TRADES = 3
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -305,6 +316,14 @@ def get_market_bias(sym_map: dict, token: str) -> tuple[str, float | None, float
     elif nifty_pct <= -0.25:
         return "BEARISH", nifty_ltp, nifty_pct, nifty_src
     return "SIDEWAYS", nifty_ltp, nifty_pct, nifty_src
+
+
+def count_open_paper_trades() -> int:
+    return sum(
+        1
+        for t in st.session_state.paper_trades
+        if t.get("Exit_Price") is None or pd.isna(t.get("Exit_Price"))
+    )
 
 
 def find_latest_available_data(start_date: datetime, max_lookback: int = 7):
@@ -1219,24 +1238,42 @@ def render_smart_plans(
     aligned_only: bool,
     market_mode: str,
 ):
+    open_slots = count_open_paper_trades()
+
     if check_live:
         market_mode, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, token)
-        if nifty_ltp is not None:
-            if market_mode == "BULLISH":
-                st.success(
-                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Prioritizing **Buy / Call** Setups"
+
+        # Trade Day / No-Trade Day Banner
+        if open_slots >= MAX_OPEN_TRADES:
+            st.warning(
+                f"🟠 **SLOT FULL ({open_slots}/{MAX_OPEN_TRADES} Open) — MANAGE ONLY** | "
+                f"Close an open trade before adding new entries. "
+                + (
+                    f"Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}]"
+                    if nifty_ltp is not None
+                    else ""
                 )
-            elif market_mode == "BEARISH":
-                st.error(
-                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Prioritizing **Sell / Put** Setups"
+            )
+        elif market_mode == "BULLISH":
+            st.success(
+                f"🟢 **ACTIVE TRADE DAY — BULLISH** | Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Focus: **Buy / Call Setups**"
+            )
+        elif market_mode == "BEARISH":
+            st.error(
+                f"🔴 **ACTIVE TRADE DAY — BEARISH** | Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Focus: **Sell / Put Setups**"
+            )
+        else:
+            st.warning(
+                f"🟡 **NO-TRADE / WAIT DAY — SIDEWAYS** | "
+                + (
+                    f"Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                    if nifty_ltp is not None
+                    else ""
                 )
-            else:
-                st.warning(
-                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Trade Breakouts Only"
-                )
+                + f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Market lacks clear momentum (±0.25% threshold)."
+            )
 
     def pick_top_pool(buildup_type: str, n: int = 10):
         sub = clean_df[
@@ -1302,15 +1339,17 @@ def render_smart_plans(
             else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
         )
         st.markdown(label)
+        if top_buy.empty:
+            st.caption("No Buy setups match the current filters/sectors.")
+            return
         st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
-        if not top_buy.empty:
-            btn_cols = st.columns(len(top_buy))
-            for idx, (_, r) in enumerate(top_buy.iterrows()):
-                if btn_cols[idx].button(
-                    f"📝 Paper BUY {r['Symbol']}",
-                    key=f"p_buy_{r['Symbol']}",
-                ):
-                    log_paper_trade(r.to_dict(), "BUY", market_mode)
+        btn_cols = st.columns(len(top_buy))
+        for idx, (_, r) in enumerate(top_buy.iterrows()):
+            if btn_cols[idx].button(
+                f"📝 Paper BUY {r['Symbol']}",
+                key=f"p_buy_{r['Symbol']}",
+            ):
+                log_paper_trade(r.to_dict(), "BUY", market_mode)
 
     def show_sell_block(is_primary: bool):
         label = (
@@ -1319,15 +1358,17 @@ def render_smart_plans(
             else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
         )
         st.markdown(label)
+        if top_sell.empty:
+            st.caption("No Sell setups match the current filters/sectors.")
+            return
         st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
-        if not top_sell.empty:
-            btn_cols = st.columns(len(top_sell))
-            for idx, (_, r) in enumerate(top_sell.iterrows()):
-                if btn_cols[idx].button(
-                    f"📝 Paper SELL {r['Symbol']}",
-                    key=f"p_sell_{r['Symbol']}",
-                ):
-                    log_paper_trade(r.to_dict(), "SELL", market_mode)
+        btn_cols = st.columns(len(top_sell))
+        for idx, (_, r) in enumerate(top_sell.iterrows()):
+            if btn_cols[idx].button(
+                f"📝 Paper SELL {r['Symbol']}",
+                key=f"p_sell_{r['Symbol']}",
+            ):
+                log_paper_trade(r.to_dict(), "SELL", market_mode)
 
     if market_mode == "BEARISH":
         show_sell_block(is_primary=True)
@@ -1575,6 +1616,16 @@ with tab_plans:
             & (df_full["Turnover_Cr"] >= 500)
             & (~df_full["Symbol"].isin(ban_symbols))
         ].copy()
+
+        selected_sectors = st.multiselect(
+            "Filter by Preferred Sectors (leave empty to scan all F&O stocks)",
+            options=list(SECTOR_MAP.keys()),
+            default=[],
+            key="plans_sector_filter",
+        )
+        if selected_sectors:
+            allowed_syms = {sym for sec in selected_sectors for sym in SECTOR_MAP[sec]}
+            clean = clean[clean["Symbol"].isin(allowed_syms)].copy()
 
         c_t1, c_t2 = st.columns(2)
         with c_t1:
