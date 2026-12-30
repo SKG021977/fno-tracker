@@ -859,11 +859,11 @@ def render_paper_trade_table(
     sym_map: dict,
     token: str,
     protect_on: bool = True,
-    protect_pct: float = 1.0,
-    protect_mode: str = "Continuous Trail SL (Follows Profit)",
+    protect_pct: float = 1.5,
+    protect_mode: str = "Auto-Book Profit",
     trail_gap_pct: float = 1.0,
     eod_sqoff_on: bool = True,
-    eod_sqoff_mode: str = "Square-Off Misaligned Only",
+    eod_sqoff_mode: str = "Square-Off ALL Open Trades",
 ):
     if not st.session_state.paper_trades:
         st.info(
@@ -1604,7 +1604,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
-    "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
+    "and tracks paper trades with Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -1756,10 +1756,10 @@ with tab_plans:
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log (Trailing SL + 3:15 PM IST Alignment Exit)")
+    st.subheader("📝 1-Week Paper Trade Review Log (Auto-Book Profit + 3:15 PM IST Exit)")
     st.caption(
-        "Manages Profit Protection (at **+1.0%** default), SL/Target, and **3:15 PM IST square-off** on the **underlying stock**, "
-        "and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
+        "Manages Profit Protection (defaults to **Auto-Book Profit at +1.5%**), SL/Target, and **3:15 PM IST Full Square-Off** "
+        "on the **underlying stock**, and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
 
     p1, p2, p3 = st.columns([1.2, 1.4, 1.4])
@@ -1774,7 +1774,7 @@ with tab_paper:
             "Trigger Profit %",
             min_value=0.5,
             max_value=3.0,
-            value=1.0,
+            value=1.5,
             step=0.25,
             key="protect_profit_pct",
             disabled=not protect_on,
@@ -1797,6 +1797,7 @@ with tab_paper:
             "Move SL to Breakeven (Let Ride)",
             "Auto-Book Profit",
         ],
+        index=2,
         horizontal=True,
         key="protect_profit_mode",
         disabled=not protect_on,
@@ -1813,6 +1814,7 @@ with tab_paper:
         eod_sqoff_mode = st.radio(
             "3:15 PM Action",
             ["Square-Off Misaligned Only", "Square-Off ALL Open Trades"],
+            index=1,
             horizontal=True,
             key="eod_sqoff_mode",
             disabled=not eod_sqoff_on,
@@ -1854,8 +1856,8 @@ with tab_paper:
         st.write("")
         if st.button("⏹️ Square-Off All"):
             m_bias, _, _, _ = get_market_bias(sym_map, UPSTOX_TOKEN)
-            cnt = square_off_trades(sym_map, UPSTOX_TOKEN, eod_sqoff_mode, m_bias)
-            st.toast(f"Squared off {cnt} trade(s) ({eod_sqoff_mode}).", icon="🕒")
+            cnt = square_off_trades(sym_map, UPSTOX_TOKEN, "Square-Off ALL Open Trades", m_bias)
+            st.toast(f"Squared off {cnt} trade(s) (ALL).", icon="🕒")
             st.rerun()
 
     with col_clear:
