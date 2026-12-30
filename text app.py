@@ -1513,14 +1513,6 @@ def render_gtt_order_sheet(
 
         entry_spot = float(t["Entry_Price"])
         sl_spot = float(t["Stop_Loss"])
-        t1_spot = float(t["Target_1"])
-        t2_raw = t.get("Target_2")
-        t2_spot = (
-            float(t2_raw)
-            if t2_raw is not None and pd.notna(t2_raw)
-            else (round(entry_spot * 1.048, 2) if side == "BUY" else round(entry_spot * 0.952, 2))
-        )
-        # Spot level matching your Auto-Book Profit % rule (default +1.5%)
         t_auto_spot = (
             round(entry_spot * (1 + profit_target_pct / 100.0), 2)
             if side == "BUY"
@@ -1544,7 +1536,7 @@ def render_gtt_order_sheet(
         if opt_ltp is None:
             opt_ltp = opt_entry
 
-        # Estimate option delta dynamically once the spot moves >= 0.5% in favor
+        # Dynamic delta estimate once spot moves >= 0.5% in favor
         delta_est = default_delta
         if opt_entry is not None and opt_ltp is not None:
             spot_move = (live_spot - entry_spot) if side == "BUY" else (entry_spot - live_spot)
@@ -1554,81 +1546,81 @@ def render_gtt_order_sheet(
                 if 0.15 <= calc_delta <= 0.95:
                     delta_est = round(calc_delta, 2)
 
-        if opt_entry is not None:
+        if opt_entry is not None and opt_entry > 0:
             if side == "BUY":
                 sl_dist_spot = sl_spot - entry_spot
                 t_auto_dist_spot = t_auto_spot - entry_spot
-                t1_dist_spot = t1_spot - entry_spot
-                t2_dist_spot = t2_spot - entry_spot
             else:
                 sl_dist_spot = entry_spot - sl_spot
                 t_auto_dist_spot = entry_spot - t_auto_spot
-                t1_dist_spot = entry_spot - t1_spot
-                t2_dist_spot = entry_spot - t2_spot
 
             opt_sl_trigger = max(0.10, round(opt_entry + sl_dist_spot * delta_est, 2))
-            opt_sl_limit = max(0.05, round(opt_sl_trigger - 0.05, 2))
             opt_t_auto = max(0.10, round(opt_entry + t_auto_dist_spot * delta_est, 2))
-            opt_t1 = max(0.10, round(opt_entry + t1_dist_spot * delta_est, 2))
-            opt_t2 = max(0.10, round(opt_entry + t2_dist_spot * delta_est, 2))
 
-            # Upstox rule: minimum trailing gap is 10% of |LTP - SL Trigger|
+            # Percentage moves on option premium
+            sl_pct = round(((opt_sl_trigger - opt_entry) / opt_entry) * 100, 1)
+            tgt_pct = round(((opt_t_auto - opt_entry) / opt_entry) * 100, 1)
+
+            # Upstox Trailing SL rule: minimum gap is 10% of |LTP - SL Trigger|
             base_ltp = opt_ltp if opt_ltp is not None else opt_entry
             raw_gap = round((live_spot * (trail_gap_pct / 100.0)) * delta_est, 2)
             min_upstox_gap = round(abs(base_ltp - opt_sl_trigger) * 0.10, 2)
             trail_gap_rs = max(0.05, round(max(raw_gap, min_upstox_gap), 2))
+            trail_gap_pct_opt = round((trail_gap_rs / opt_entry) * 100, 1)
 
             capital_rs = round(opt_entry * lot, 2)
-            est_profit_auto_rs = round((opt_t_auto - opt_entry) * lot, 2)
             est_risk_rs = round((opt_sl_trigger - opt_entry) * lot, 2)
+            est_reward_rs = round((opt_t_auto - opt_entry) * lot, 2)
+
+            box1_entry = f"₹{opt_entry:,.2f}"
+            box2_sl = f"₹{opt_sl_trigger:,.2f} ({sl_pct:+.1f}%)"
+            box3_tsl = f"₹{trail_gap_rs:,.2f} ({trail_gap_pct_opt:.1f}%)"
+            box4_tgt = f"₹{opt_t_auto:,.2f} ({tgt_pct:+.1f}%)"
         else:
-            opt_sl_trigger = opt_sl_limit = opt_t_auto = opt_t1 = opt_t2 = trail_gap_rs = None
-            capital_rs = est_profit_auto_rs = est_risk_rs = None
+            capital_rs = est_risk_rs = est_reward_rs = None
+            box1_entry = box2_sl = box3_tsl = box4_tgt = "—"
 
         sheet_rows.append(
             {
                 "Contract": f"{sym} {expiry} {opt_label}",
                 "Qty (Lot)": lot,
                 "Capital (₹)": capital_rs,
-                "Opt_Entry": opt_entry,
-                "Opt_LTP": opt_ltp,
-                "Est_Delta": delta_est,
-                "SL_Trigger (₹)": opt_sl_trigger,
-                "SL_Limit (₹)": opt_sl_limit,
-                "Trail_Gap (₹)": trail_gap_rs,
-                f"Target_{profit_target_pct:g}% (₹)": opt_t_auto,
-                "Target_1 (3%)": opt_t1,
-                "Target_2 (4.8%)": opt_t2,
+                "1. Place Order If (Entry)": box1_entry,
+                "2. Stop-Loss (Sell)": box2_sl,
+                "3. Trailing SL (Gap)": box3_tsl,
+                "4. Target (Sell)": box4_tgt,
                 "Est_Risk (₹)": est_risk_rs,
-                f"Est_Reward_{profit_target_pct:g}% (₹)": est_profit_auto_rs,
+                "Est_Reward (₹)": est_reward_rs,
+                "Est_Delta": delta_est,
             }
         )
 
     df_gtt = pd.DataFrame(sheet_rows)
-    target_col = f"Target_{profit_target_pct:g}% (₹)"
-    reward_col = f"Est_Reward_{profit_target_pct:g}% (₹)"
-
     st.dataframe(
         df_gtt.style.format(
             {
                 "Qty (Lot)": lambda x: f"{int(x)}",
                 "Capital (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Opt_Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Opt_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Est_Delta": lambda x: f"{x:.2f}",
-                "SL_Trigger (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "SL_Limit (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Trail_Gap (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                target_col: lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Target_1 (3%)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Target_2 (4.8%)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
                 "Est_Risk (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
-                reward_col: lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+                "Est_Reward (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+                "Est_Delta": lambda x: f"{x:.2f}",
             }
         ),
         use_container_width=True,
         hide_index=True,
     )
+
+    st.markdown("#### 📌 Quick Copy Cards (Upstox GTT Order Form)")
+    for row in sheet_rows:
+        with st.container(border=True):
+            st.markdown(
+                f"**{row['Contract']}** &nbsp;|&nbsp; Qty: **{row['Qty (Lot)']}** &nbsp;|&nbsp; Delta: `{row['Est_Delta']:.2f}`"
+            )
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("1. Place Order If (Entry)", row["1. Place Order If (Entry)"])
+            c2.metric("2. Stop-Loss (Sell)", row["2. Stop-Loss (Sell)"])
+            c3.metric("3. Trailing SL (Gap)", row["3. Trailing SL (Gap)"])
+            c4.metric("4. Target (Sell)", row["4. Target (Sell)"])
 
     st.download_button(
         "⬇️ Export Live GTT Order Sheet CSV",
@@ -1638,9 +1630,8 @@ def render_gtt_order_sheet(
     )
 
     st.caption(
-        "Option levels are delta-based estimates—actual fills can shift with IV and overnight Theta. "
-        "Keep `SL_Limit` slightly below `SL_Trigger` in Upstox so stop-loss orders execute cleanly. "
-        "Minimum `Trail_Gap` follows Upstox's 10% rule (`0.10 × |LTP - SL_Trigger|`)."
+        "Option levels are delta-based estimates—actual fills can shift slightly with IV and Theta. "
+        "Trailing SL Gap automatically respects Upstox's minimum 10% rule (`0.10 × |LTP - SL Trigger|`)."
     )
 
 
@@ -1649,7 +1640,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
-    "and tracks paper trades with Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
+    "and tracks paper trades with Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits, Upstox GTT 4-Box Quick Copy Cards & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -1936,10 +1927,10 @@ with tab_paper:
         )
 
 with tab_gtt:
-    st.subheader("📋 Ready-to-Copy Upstox GTT + Trailing SL Order Sheet")
+    st.subheader("📋 Ready-to-Copy Upstox GTT Order Sheet")
     st.caption(
-        "Use this tab side-by-side with **pro.upstox.com** to enter your **SL Trigger**, **SL Limit**, "
-        "**Trailing Gap**, and **Target** directly on the option contract."
+        "Matches the exact 4 input boxes on **pro.upstox.com** / Upstox app: "
+        "**Place Order If**, **Stop-Loss**, **Trailing SL**, and **Target**."
     )
     g1, g2 = st.columns(2)
     with g1:
