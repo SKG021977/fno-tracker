@@ -184,6 +184,49 @@ def fetch_upstox_quote(instrument_key: str, token: str):
 
 
 @st.cache_data(ttl=55, show_spinner=False)
+def fetch_upstox_quotes_batch(instrument_keys: tuple[str, ...], token: str) -> dict:
+    """Fetches LTP, % change, and live intraday volume for multiple stocks in one Upstox call."""
+    if not token or not instrument_keys:
+        return {}
+    url = "https://api.upstox.com/v2/market-quote/quotes"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+    try:
+        resp = requests.get(
+            url,
+            headers=headers,
+            params={"instrument_key": ",".join(instrument_keys)},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return {}
+        data = resp.json().get("data", {})
+        out = {}
+        for _, q in data.items():
+            inst_key = q.get("instrument_token")
+            ltp = q.get("last_price")
+            if not inst_key or ltp is None:
+                continue
+            ltp = float(ltp)
+            net_chg = q.get("net_change")
+            ohlc = q.get("ohlc", {}) or {}
+            prev_close = ohlc.get("close")
+            if net_chg is not None and float(net_chg) != 0 and (ltp - float(net_chg)) != 0:
+                pct = round((float(net_chg) / (ltp - float(net_chg))) * 100, 2)
+            elif prev_close and float(prev_close) > 0:
+                pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
+            else:
+                pct = 0.0
+            vol = int(q.get("volume", 0) or 0)
+            out[inst_key] = {"ltp": round(ltp, 2), "pct": pct, "volume": vol}
+        return out
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=55, show_spinner=False)
 def fetch_upstox_option_chain(
     instrument_key: str, expiry_iso: str, target_strike: float, opt_type: str, token: str
 ):
@@ -400,6 +443,73 @@ def enrich_with_live(
     out["Option_Key"] = opt_keys
     out["Lot_Size"] = lot_sizes
     return out
+
+
+def rank_live_top_3(
+    pool_df: pd.DataFrame,
+    side: str,
+    sym_map: dict,
+    lot_map: dict,
+    token: str,
+    aligned_only: bool = True,
+) -> pd.DataFrame:
+    """Scores EOD institutional pool using live Upstox price + volume and returns Top 3."""
+    if pool_df.empty:
+        return pool_df
+
+    df = pool_df.copy()
+    keys = [sym_map.get(s.upper()) for s in df["Symbol"] if sym_map.get(s.upper())]
+    batch = fetch_upstox_quotes_batch(tuple(dict.fromkeys(keys)), token) if token else {}
+
+    ltps, pcts, vols, srcs, statuses, aligns = [], [], [], [], [], []
+    for _, row in df.iterrows():
+        sym = row["Symbol"]
+        ikey = sym_map.get(sym.upper())
+        q = batch.get(ikey) if ikey else None
+        if q:
+            ltp, pct, vol, src = q["ltp"], q["pct"], q["volume"], "Upstox"
+        else:
+            ltp, pct, src = get_live_quote_smart(sym, sym_map, token)
+            vol = 0
+        ltps.append(ltp)
+        pcts.append(pct)
+        vols.append(vol)
+        srcs.append(src)
+        statuses.append(
+            get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side)
+        )
+        aligns.append(get_alignment_tag(pct, side))
+
+    df["Live_LTP"] = ltps
+    df["Live_Chg_%"] = pcts
+    df["Live_Vol"] = vols
+    df["Feed"] = srcs
+    df["Live_Status"] = statuses
+    df["Live_Alignment"] = aligns
+
+    if aligned_only:
+        if side == "BUY":
+            valid = df[
+                (df["Live_Chg_%"].fillna(-99) > 0)
+                & (~df["Live_Status"].str.contains("Stop-Loss Hit", na=False))
+            ]
+        else:
+            valid = df[
+                (df["Live_Chg_%"].fillna(99) < 0)
+                & (~df["Live_Status"].str.contains("Stop-Loss Hit", na=False))
+            ]
+        if not valid.empty:
+            df = valid.copy()
+
+    dir_mult = 1.0 if side == "BUY" else -1.0
+    df["Live_Score"] = (
+        df["OI_Chg_%"].fillna(0) * 0.4
+        + df["DELIV_PER"].fillna(0) * 0.2
+        + (df["Live_Chg_%"].fillna(0) * dir_mult) * 10.0
+    ).round(2)
+
+    top3 = df.sort_values(["Live_Score", "Live_Vol"], ascending=[False, False]).head(3).copy()
+    return enrich_with_live(top3, side, sym_map, lot_map, token)
 
 
 def log_paper_trade(row: dict, side: str, market_bias: str):
@@ -624,7 +734,6 @@ def highlight_pnl(val):
 
 
 def square_off_single_trade(idx: int, sym_map: dict, token: str):
-    """Manually closes one specific trade at its current live spot and option price."""
     if idx < 0 or idx >= len(st.session_state.paper_trades):
         return False
     t = st.session_state.paper_trades[idx]
@@ -1101,6 +1210,153 @@ def live_paper_trade_fragment(
     )
 
 
+def render_smart_plans(
+    clean_df: pd.DataFrame,
+    sym_map: dict,
+    lot_map: dict,
+    token: str,
+    check_live: bool,
+    aligned_only: bool,
+    market_mode: str,
+):
+    if check_live:
+        market_mode, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, token)
+        if nifty_ltp is not None:
+            if market_mode == "BULLISH":
+                st.success(
+                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                    "Prioritizing **Buy / Call** Setups"
+                )
+            elif market_mode == "BEARISH":
+                st.error(
+                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                    "Prioritizing **Sell / Put** Setups"
+                )
+            else:
+                st.warning(
+                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
+                    "Trade Breakouts Only"
+                )
+
+    def pick_top_pool(buildup_type: str, n: int = 10):
+        sub = clean_df[
+            (clean_df["Buildup"] == buildup_type)
+            & (clean_df["DELIV_PER"] >= 50)
+            & (clean_df["OI_Chg_%"] >= 2.0)
+        ]
+        if len(sub) < n:
+            sub = clean_df[(clean_df["Buildup"] == buildup_type) & (clean_df["DELIV_PER"] >= 45)]
+        if len(sub) < n:
+            sub = clean_df[clean_df["Buildup"] == buildup_type]
+        return sub.sort_values(["OI_Chg_%", "DELIV_PER"], ascending=[False, False]).head(n)
+
+    sell_pool = pick_top_pool("Short Buildup", n=10)
+    buy_pool = pick_top_pool("Long Buildup", n=10)
+
+    if check_live:
+        with st.spinner("Scanning Top 10 institutional pool with live Upstox quotes & volume..."):
+            top_sell = rank_live_top_3(sell_pool, "SELL", sym_map, lot_map, token, aligned_only)
+            top_buy = rank_live_top_3(buy_pool, "BUY", sym_map, lot_map, token, aligned_only)
+    else:
+        top_sell = sell_pool.head(3)
+        top_buy = buy_pool.head(3)
+
+    plan_cols = [
+        "Symbol",
+        "Fut_Close",
+        "OI_Chg_%",
+        "DELIV_PER",
+        "Entry_Trigger",
+        "Stop_Loss",
+        "Target_1",
+        "Target_2",
+        "Suggested_Option",
+        "Expiry_Date",
+    ]
+    if check_live:
+        plan_cols = [
+            "Symbol",
+            "Live_LTP",
+            "Live_Chg_%",
+            "Live_Vol",
+            "Live_Alignment",
+            "Live_Status",
+            "Suggested_Option",
+            "Expiry_Date",
+            "Option_LTP",
+            "Option_IV_%",
+            "Lot_Size",
+            "Entry_Trigger",
+            "Stop_Loss",
+            "Target_1",
+            "Target_2",
+            "OI_Chg_%",
+            "DELIV_PER",
+            "Feed",
+        ]
+
+    def show_buy_block(is_primary: bool):
+        label = (
+            "### 🔺 Top 3 Buy Setups (PRIMARY FOCUS — Call / Long)"
+            if is_primary
+            else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
+        )
+        st.markdown(label)
+        st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
+        if not top_buy.empty:
+            btn_cols = st.columns(len(top_buy))
+            for idx, (_, r) in enumerate(top_buy.iterrows()):
+                if btn_cols[idx].button(
+                    f"📝 Paper BUY {r['Symbol']}",
+                    key=f"p_buy_{r['Symbol']}",
+                ):
+                    log_paper_trade(r.to_dict(), "BUY", market_mode)
+
+    def show_sell_block(is_primary: bool):
+        label = (
+            "### 🔻 Top 3 Sell Setups (PRIMARY FOCUS — Put / Short)"
+            if is_primary
+            else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
+        )
+        st.markdown(label)
+        st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
+        if not top_sell.empty:
+            btn_cols = st.columns(len(top_sell))
+            for idx, (_, r) in enumerate(top_sell.iterrows()):
+                if btn_cols[idx].button(
+                    f"📝 Paper SELL {r['Symbol']}",
+                    key=f"p_sell_{r['Symbol']}",
+                ):
+                    log_paper_trade(r.to_dict(), "SELL", market_mode)
+
+    if market_mode == "BEARISH":
+        show_sell_block(is_primary=True)
+        show_buy_block(is_primary=False)
+    elif market_mode == "BULLISH":
+        show_buy_block(is_primary=True)
+        show_sell_block(is_primary=False)
+    else:
+        show_sell_block(is_primary=False)
+        show_buy_block(is_primary=False)
+
+    st.caption(f"Plans last updated at: **{now_ist().strftime('%I:%M:%S %p IST')}**")
+
+
+@st.fragment(run_every=60)
+def live_smart_plans_fragment(
+    clean_df: pd.DataFrame,
+    sym_map: dict,
+    lot_map: dict,
+    token: str,
+    check_live: bool,
+    aligned_only: bool,
+    market_mode: str,
+):
+    render_smart_plans(
+        clean_df, sym_map, lot_map, token, check_live, aligned_only, market_mode
+    )
+
+
 def render_gtt_order_sheet(
     sym_map: dict, token: str, trail_gap_pct: float = 1.0, default_delta: float = 0.50
 ):
@@ -1220,7 +1476,7 @@ def render_gtt_order_sheet(
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
+    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 using Upstox price & volume, "
     "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Individual Exits, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
 )
 
@@ -1239,6 +1495,7 @@ with st.sidebar:
     check_live = st.toggle("📡 Auto-Check Live Market & Option Chain", value=True)
     if st.button("🔄 Refresh Live Prices Now"):
         fetch_upstox_quote.clear()
+        fetch_upstox_quotes_batch.clear()
         fetch_upstox_option_chain.clear()
         fetch_yfinance_quote.clear()
         st.rerun()
@@ -1309,26 +1566,6 @@ with tab_plans:
     if ban_symbols:
         st.caption(f"🚫 Auto-excluded from F&O Ban List: {', '.join(sorted(ban_symbols))}")
 
-    market_mode = "SIDEWAYS"
-    if check_live:
-        market_mode, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, UPSTOX_TOKEN)
-        if nifty_ltp is not None:
-            if market_mode == "BULLISH":
-                st.success(
-                    f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Prioritizing **Buy / Call** Setups"
-                )
-            elif market_mode == "BEARISH":
-                st.error(
-                    f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Prioritizing **Sell / Put** Setups"
-                )
-            else:
-                st.warning(
-                    f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                    "Trade Breakouts Only"
-                )
-
     if df_full.empty:
         st.warning("No F&O Bhavcopy found in the last 7 days.")
     else:
@@ -1339,102 +1576,28 @@ with tab_plans:
             & (~df_full["Symbol"].isin(ban_symbols))
         ].copy()
 
-        def pick_top_3(buildup_type: str):
-            sub = clean[
-                (clean["Buildup"] == buildup_type)
-                & (clean["DELIV_PER"] >= 50)
-                & (clean["OI_Chg_%"] >= 2.0)
-            ]
-            if len(sub) < 3:
-                sub = clean[(clean["Buildup"] == buildup_type) & (clean["DELIV_PER"] >= 45)]
-            if len(sub) < 3:
-                sub = clean[clean["Buildup"] == buildup_type]
-            return sub.sort_values(["OI_Chg_%", "DELIV_PER"], ascending=[False, False]).head(3)
-
-        top_sell = pick_top_3("Short Buildup")
-        top_buy = pick_top_3("Long Buildup")
-
-        if check_live:
-            with st.spinner("Checking live prices & Option Chain premiums for Top 3 Sell & Buy..."):
-                top_sell = enrich_with_live(top_sell, "SELL", sym_map, lot_map, UPSTOX_TOKEN)
-                top_buy = enrich_with_live(top_buy, "BUY", sym_map, lot_map, UPSTOX_TOKEN)
-
-        plan_cols = [
-            "Symbol",
-            "Fut_Close",
-            "OI_Chg_%",
-            "DELIV_PER",
-            "Entry_Trigger",
-            "Stop_Loss",
-            "Target_1",
-            "Target_2",
-            "Suggested_Option",
-            "Expiry_Date",
-        ]
-        if check_live:
-            plan_cols = [
-                "Symbol",
-                "Live_LTP",
-                "Live_Chg_%",
-                "Live_Alignment",
-                "Live_Status",
-                "Suggested_Option",
-                "Expiry_Date",
-                "Option_LTP",
-                "Option_IV_%",
-                "Lot_Size",
-                "Entry_Trigger",
-                "Stop_Loss",
-                "Target_1",
-                "Target_2",
-                "OI_Chg_%",
-                "DELIV_PER",
-                "Feed",
-            ]
-
-        def show_buy_block(is_primary: bool):
-            label = (
-                "### 🔺 Top 3 Buy Setups (PRIMARY FOCUS — Call / Long)"
-                if is_primary
-                else "### 🔺 Top 3 Buy Setups (Secondary / Counter-Trend)"
+        c_t1, c_t2 = st.columns(2)
+        with c_t1:
+            aligned_only = st.toggle(
+                "🔥 Aligned Live Movers Only (Dynamic Top 3)",
+                value=True,
+                key="plans_aligned_only",
             )
-            st.markdown(label)
-            st.dataframe(top_buy[plan_cols], use_container_width=True, hide_index=True)
-            if not top_buy.empty:
-                btn_cols = st.columns(len(top_buy))
-                for idx, (_, r) in enumerate(top_buy.iterrows()):
-                    if btn_cols[idx].button(
-                        f"📝 Paper BUY {r['Symbol']}",
-                        key=f"p_buy_{r['Symbol']}",
-                    ):
-                        log_paper_trade(r.to_dict(), "BUY", market_mode)
-
-        def show_sell_block(is_primary: bool):
-            label = (
-                "### 🔻 Top 3 Sell Setups (PRIMARY FOCUS — Put / Short)"
-                if is_primary
-                else "### 🔻 Top 3 Sell Setups (Secondary / Counter-Trend)"
+        with c_t2:
+            auto_refresh_plans = st.toggle(
+                "⏱️ Auto-Refresh Plans Every 60 Seconds",
+                value=True,
+                key="plans_auto_refresh",
             )
-            st.markdown(label)
-            st.dataframe(top_sell[plan_cols], use_container_width=True, hide_index=True)
-            if not top_sell.empty:
-                btn_cols = st.columns(len(top_sell))
-                for idx, (_, r) in enumerate(top_sell.iterrows()):
-                    if btn_cols[idx].button(
-                        f"📝 Paper SELL {r['Symbol']}",
-                        key=f"p_sell_{r['Symbol']}",
-                    ):
-                        log_paper_trade(r.to_dict(), "SELL", market_mode)
 
-        if market_mode == "BEARISH":
-            show_sell_block(is_primary=True)
-            show_buy_block(is_primary=False)
-        elif market_mode == "BULLISH":
-            show_buy_block(is_primary=True)
-            show_sell_block(is_primary=False)
+        if auto_refresh_plans and check_live:
+            live_smart_plans_fragment(
+                clean, sym_map, lot_map, UPSTOX_TOKEN, check_live, aligned_only, "SIDEWAYS"
+            )
         else:
-            show_sell_block(is_primary=False)
-            show_buy_block(is_primary=False)
+            render_smart_plans(
+                clean, sym_map, lot_map, UPSTOX_TOKEN, check_live, aligned_only, "SIDEWAYS"
+            )
 
         st.info(
             "Tap any **📝 Paper BUY / SELL** button above to log the trade—including its live **Option Premium (`Opt_Entry`)** and **Lot Size**—into your **Paper Trade** tab."
