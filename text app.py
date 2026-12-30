@@ -2,7 +2,7 @@ import gzip
 import io
 import json
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import feedparser
@@ -17,6 +17,13 @@ st.set_page_config(
     page_icon="📊",
     layout="wide",
 )
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
+
 
 HEADERS = {
     "User-Agent": (
@@ -111,7 +118,6 @@ def load_ban_list():
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_upstox_instruments():
-    """Loads equity instrument keys AND stock option lot sizes from Upstox's NSE instrument file."""
     url = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
     sym_map = {"NIFTY": "NSE_INDEX|Nifty 50"}
     lot_map = {}
@@ -142,8 +148,6 @@ def load_upstox_instruments():
 
 @st.cache_data(ttl=55, show_spinner=False)
 def fetch_upstox_quote(instrument_key: str, token: str):
-    """Fetches live LTP and % change from Upstox v2 Full Market Quote API.
-    Prioritizes net_change over ohlc.close to avoid 0% during live market hours."""
     if not token or not instrument_key:
         return None, None
     url = "https://api.upstox.com/v2/market-quote/quotes"
@@ -183,7 +187,6 @@ def fetch_upstox_quote(instrument_key: str, token: str):
 def fetch_upstox_option_chain(
     instrument_key: str, expiry_iso: str, target_strike: float, opt_type: str, token: str
 ):
-    """Fetches live Option Chain from Upstox v2 and returns (opt_ltp, opt_iv, opt_key, matched_strike)."""
     if not token or not instrument_key or not expiry_iso or opt_type not in ("CE", "PE"):
         return None, None, None, None
     url = "https://api.upstox.com/v2/option/chain"
@@ -250,6 +253,17 @@ def get_live_quote_smart(symbol: str, sym_map: dict, token: str):
     return ltp, pct, "Yahoo"
 
 
+def get_market_bias(sym_map: dict, token: str) -> tuple[str, float | None, float | None, str]:
+    nifty_ltp, nifty_pct, nifty_src = get_live_quote_smart("NIFTY", sym_map, token)
+    if nifty_ltp is None or nifty_pct is None:
+        return "SIDEWAYS", None, None, nifty_src
+    if nifty_pct >= 0.25:
+        return "BULLISH", nifty_ltp, nifty_pct, nifty_src
+    elif nifty_pct <= -0.25:
+        return "BEARISH", nifty_ltp, nifty_pct, nifty_src
+    return "SIDEWAYS", nifty_ltp, nifty_pct, nifty_src
+
+
 def find_latest_available_data(start_date: datetime, max_lookback: int = 7):
     for i in range(max_lookback + 1):
         candidate = start_date - timedelta(days=i)
@@ -314,7 +328,6 @@ def get_alignment_tag(live_pct, side: str) -> str:
 
 
 def parse_option_label(opt_label: str):
-    """Parses '22000 PE' -> (22000.0, 'PE')."""
     if not opt_label or opt_label == "-":
         return None, None
     parts = str(opt_label).strip().split()
@@ -327,7 +340,6 @@ def parse_option_label(opt_label: str):
 
 
 def expiry_to_iso(expiry_str: str) -> str | None:
-    """Converts '25-Jan-2027' -> '2027-01-25'."""
     if not expiry_str or expiry_str == "-":
         return None
     try:
@@ -391,7 +403,6 @@ def enrich_with_live(
 
 
 def log_paper_trade(row: dict, side: str, market_bias: str):
-    """Logs a paper trade with underlying SL/T1/T2 AND live Option Chain entry/lot size."""
     raw_entry = row.get("Live_LTP") or row.get("Entry_Trigger") or row.get("Fut_Close")
     entry_price = round(float(raw_entry), 2)
 
@@ -409,7 +420,7 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
     lot_size = int(row.get("Lot_Size", 1) or 1)
 
     trade = {
-        "Date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "Date": now_ist().strftime("%Y-%m-%d %H:%M"),
         "Market_Bias": market_bias,
         "Symbol": row["Symbol"],
         "Side": side,
@@ -499,8 +510,7 @@ def process_institutional_data(
     fut["XpryDt"] = pd.to_datetime(fut["XpryDt"], errors="coerce")
     fut = fut.sort_values(["TckrSymb", "XpryDt"])
 
-    # Auto-roll to next month expiry if more than 20 days of the current month have passed
-    check_dt = ref_date if ref_date is not None else datetime.now()
+    check_dt = ref_date if ref_date is not None else now_ist().replace(tzinfo=None)
     use_next_month = check_dt.day > 20
 
     if use_next_month:
@@ -613,6 +623,37 @@ def highlight_pnl(val):
     return ""
 
 
+def square_off_trades(sym_map: dict, token: str, mode: str, market_bias: str):
+    closed_cnt = 0
+    for t in st.session_state.paper_trades:
+        exit_raw = t.get("Exit_Price")
+        if exit_raw is not None and pd.notna(exit_raw):
+            continue
+        side = t["Side"]
+        is_misaligned = (market_bias == "BULLISH" and side == "SELL") or (
+            market_bias == "BEARISH" and side == "BUY"
+        )
+        if mode == "Square-Off Misaligned Only" and not is_misaligned:
+            continue
+        sym = t["Symbol"]
+        ltp, _, _ = get_live_quote_smart(sym, sym_map, token)
+        exit_price = ltp if ltp is not None else float(t["Entry_Price"])
+        opt_key = t.get("Option_Key")
+        opt_ltp = None
+        if token and opt_key:
+            opt_ltp, _ = fetch_upstox_quote(str(opt_key), token)
+        t["Exit_Price"] = round(exit_price, 2)
+        if opt_ltp is not None:
+            t["Option_Exit"] = round(opt_ltp, 2)
+        t["Status"] = (
+            "🕒 EOD Misaligned Exit"
+            if mode == "Square-Off Misaligned Only"
+            else "🕒 EOD Square-Off (All)"
+        )
+        closed_cnt += 1
+    return closed_cnt
+
+
 def render_paper_trade_table(
     sym_map: dict,
     token: str,
@@ -620,15 +661,27 @@ def render_paper_trade_table(
     protect_pct: float = 1.0,
     protect_mode: str = "Continuous Trail SL (Follows Profit)",
     trail_gap_pct: float = 1.0,
+    eod_sqoff_on: bool = True,
+    eod_sqoff_mode: str = "Square-Off Misaligned Only",
 ):
-    """Renders Paper Trade summary cards, Profit Protection (Breakeven / Continuous Trail / Auto-Book),
-    Trade Value, live Option Chain P&L, and CSV export."""
     if not st.session_state.paper_trades:
         st.info(
             "No paper trades logged yet. Go to **🎯 Smart Trade Plans (EOD + Live)** and tap "
             "**📝 Paper BUY / SELL** on 1–2 setups at 9:30 AM to start your 1-week review."
         )
         return
+
+    current_ist = now_ist()
+    is_eod_time = (current_ist.hour > 15) or (current_ist.hour == 15 and current_ist.minute >= 15)
+    market_bias, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, token)
+
+    if eod_sqoff_on and is_eod_time:
+        st.warning(
+            f"🕒 **3:15 PM IST Square-Off Window Active** ({current_ist.strftime('%I:%M %p IST')}) — "
+            f"Market Bias: **{market_bias}**"
+            + (f" (Nifty {nifty_pct:+.2f}%)" if nifty_pct is not None else "")
+            + f" | Mode: **{eod_sqoff_mode}**"
+        )
 
     rows = []
     wins = 0
@@ -676,6 +729,26 @@ def render_paper_trade_table(
             opt_ltp = fetched_opt_ltp
         elif is_closed and opt_exit_raw is not None and pd.notna(opt_exit_raw):
             opt_ltp = float(opt_exit_raw)
+
+        # Auto 3:15 PM IST Square-Off Check (before SL/Target evaluation)
+        if not is_closed and eod_sqoff_on and is_eod_time:
+            is_misaligned = (market_bias == "BULLISH" and side == "SELL") or (
+                market_bias == "BEARISH" and side == "BUY"
+            )
+            if eod_sqoff_mode == "Square-Off ALL Open Trades" or (
+                eod_sqoff_mode == "Square-Off Misaligned Only" and is_misaligned
+            ):
+                t["Exit_Price"] = round(live_price, 2)
+                if opt_ltp is not None:
+                    t["Option_Exit"] = round(opt_ltp, 2)
+                t["Status"] = (
+                    "🕒 3:15 PM Square-Off (All)"
+                    if eod_sqoff_mode == "Square-Off ALL Open Trades"
+                    else f"🕒 3:15 PM Misaligned Exit ({market_bias})"
+                )
+                exit_raw = t["Exit_Price"]
+                status_saved = t["Status"]
+                is_closed = True
 
         if is_closed:
             eval_price = float(exit_raw)
@@ -938,13 +1011,17 @@ def render_paper_trade_table(
     )
 
     st.dataframe(styled_df, use_container_width=True, hide_index=True)
-    st.caption(f"Last checked at: **{datetime.now().strftime('%I:%M:%S %p IST')}**")
+    st.caption(
+        f"Last checked at: **{current_ist.strftime('%I:%M:%S %p IST')}** | "
+        f"Live Market Bias: **{market_bias}**"
+        + (f" (Nifty {nifty_pct:+.2f}%)" if nifty_pct is not None else "")
+    )
 
     export_df = pd.DataFrame(st.session_state.paper_trades)
     st.download_button(
         "⬇️ Export Paper Log CSV (Backup for Next Day)",
         export_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"fno_paper_log_{datetime.now().strftime('%Y%m%d')}.csv",
+        file_name=f"fno_paper_log_{current_ist.strftime('%Y%m%d')}.csv",
         mime="text/csv",
     )
 
@@ -957,9 +1034,133 @@ def live_paper_trade_fragment(
     protect_pct: float,
     protect_mode: str,
     trail_gap_pct: float,
+    eod_sqoff_on: bool,
+    eod_sqoff_mode: str,
 ):
     render_paper_trade_table(
-        sym_map, token, protect_on, protect_pct, protect_mode, trail_gap_pct
+        sym_map,
+        token,
+        protect_on,
+        protect_pct,
+        protect_mode,
+        trail_gap_pct,
+        eod_sqoff_on,
+        eod_sqoff_mode,
+    )
+
+
+def render_gtt_order_sheet(
+    sym_map: dict, token: str, trail_gap_pct: float = 1.0, default_delta: float = 0.50
+):
+    open_trades = [
+        t
+        for t in st.session_state.paper_trades
+        if t.get("Exit_Price") is None or pd.isna(t.get("Exit_Price"))
+    ]
+    if not open_trades:
+        st.info(
+            "No open trades found. Load your saved CSV in **📝 Paper Trade** or log a setup from "
+            "**🎯 Smart Trade Plans** to generate ready-to-place Upstox GTT numbers."
+        )
+        return
+
+    sheet_rows = []
+    for t in open_trades:
+        sym = t["Symbol"]
+        side = t["Side"]
+        opt_label = t.get("Option", "-")
+        expiry = t.get("Expiry_Date", "-")
+        lot = int(t.get("Lot_Size", 1) or 1) if pd.notna(t.get("Lot_Size", 1)) else 1
+        entry_spot = float(t["Entry_Price"])
+        sl_spot = float(t["Stop_Loss"])
+        t1_spot = float(t["Target_1"])
+        t2_raw = t.get("Target_2")
+        t2_spot = (
+            float(t2_raw)
+            if t2_raw is not None and pd.notna(t2_raw)
+            else (round(entry_spot * 1.048, 2) if side == "BUY" else round(entry_spot * 0.952, 2))
+        )
+
+        opt_entry_raw = t.get("Option_Entry")
+        opt_entry = float(opt_entry_raw) if opt_entry_raw is not None and pd.notna(opt_entry_raw) else None
+        opt_key = t.get("Option_Key")
+
+        spot_ltp, _, _ = get_live_quote_smart(sym, sym_map, token)
+        live_spot = spot_ltp if spot_ltp is not None else entry_spot
+
+        opt_ltp = None
+        if token and opt_key:
+            opt_ltp, _ = fetch_upstox_quote(str(opt_key), token)
+        if opt_ltp is None:
+            opt_ltp = opt_entry
+
+        delta_est = default_delta
+        if opt_entry is not None and opt_ltp is not None:
+            spot_move = (live_spot - entry_spot) if side == "BUY" else (entry_spot - live_spot)
+            opt_move = opt_ltp - opt_entry
+            if abs(spot_move) >= entry_spot * 0.005 and opt_move > 0:
+                calc_delta = opt_move / spot_move
+                if 0.15 <= calc_delta <= 0.95:
+                    delta_est = round(calc_delta, 2)
+
+        if opt_entry is not None:
+            if side == "BUY":
+                sl_dist_spot = sl_spot - entry_spot
+                t1_dist_spot = t1_spot - entry_spot
+                t2_dist_spot = t2_spot - entry_spot
+            else:
+                sl_dist_spot = entry_spot - sl_spot
+                t1_dist_spot = entry_spot - t1_spot
+                t2_dist_spot = entry_spot - t2_spot
+
+            opt_sl_trigger = max(0.10, round(opt_entry + sl_dist_spot * delta_est, 2))
+            opt_sl_limit = max(0.05, round(opt_sl_trigger - 0.05, 2))
+            opt_t1 = max(0.10, round(opt_entry + t1_dist_spot * delta_est, 2))
+            opt_t2 = max(0.10, round(opt_entry + t2_dist_spot * delta_est, 2))
+
+            base_ltp = opt_ltp if opt_ltp is not None else opt_entry
+            raw_gap = round((live_spot * (trail_gap_pct / 100.0)) * delta_est, 2)
+            min_upstox_gap = round(abs(base_ltp - opt_sl_trigger) * 0.10, 2)
+            trail_gap_rs = max(0.05, round(max(raw_gap, min_upstox_gap), 2))
+        else:
+            opt_sl_trigger = opt_sl_limit = opt_t1 = opt_t2 = trail_gap_rs = None
+
+        sheet_rows.append(
+            {
+                "Contract": f"{sym} {expiry} {opt_label}",
+                "Qty (Lot)": lot,
+                "Opt_Entry": opt_entry,
+                "Opt_LTP": opt_ltp,
+                "Est_Delta": delta_est,
+                "SL_Trigger (₹)": opt_sl_trigger,
+                "SL_Limit (₹)": opt_sl_limit,
+                "Trail_Gap (₹)": trail_gap_rs,
+                "Target_1 (₹)": opt_t1,
+                "Target_2 (₹)": opt_t2,
+            }
+        )
+
+    df_gtt = pd.DataFrame(sheet_rows)
+    st.dataframe(
+        df_gtt.style.format(
+            {
+                "Qty (Lot)": lambda x: f"{int(x)}",
+                "Opt_Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Opt_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Est_Delta": lambda x: f"{x:.2f}",
+                "SL_Trigger (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "SL_Limit (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Trail_Gap (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Target_1 (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+                "Target_2 (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(
+        "Option levels are delta-based estimates—actual fills can shift slightly with IV and overnight Theta. "
+        "Keep `SL_Limit` slightly below `SL_Trigger` in Upstox so stop-loss orders execute cleanly."
     )
 
 
@@ -968,7 +1169,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, pulls live Upstox Option Chain premiums & lot sizes, "
-    "and tracks paper trades with Continuous Trailing SL, Profit Protection & 60s Auto-Refresh."
+    "and tracks paper trades with Continuous Trailing SL, 3:15 PM IST Alignment Square-Off, Upstox GTT Cheat Sheet & 60s Auto-Refresh."
 )
 
 with st.sidebar:
@@ -978,7 +1179,7 @@ with st.sidebar:
     else:
         st.warning("Using Yahoo Finance (no Upstox token in Secrets)")
 
-    default_date = datetime.now()
+    default_date = now_ist().replace(tzinfo=None)
     if default_date.weekday() >= 5:
         default_date -= timedelta(days=default_date.weekday() - 4)
     selected_date = st.date_input("Select Trading Date (EOD)", value=default_date)
@@ -1022,10 +1223,11 @@ if fo_raw is not None and effective_date.date() != selected_date:
     )
 
 paper_count = len(st.session_state.paper_trades)
-tab_plans, tab_paper, tab_scanner, tab_fii, tab_news = st.tabs(
+tab_plans, tab_paper, tab_gtt, tab_scanner, tab_fii, tab_news = st.tabs(
     [
         "🎯 Smart Trade Plans (EOD + Live)",
         f"📝 Paper Trade ({paper_count})",
+        "📋 Live Order Sheet (Upstox GTT)",
         "🔍 F&O Stock Scanner",
         "🏦 FII / DII / Pro OI",
         "📰 Live Stock & Market News",
@@ -1036,7 +1238,7 @@ df_full = pd.DataFrame()
 rolled_to_next_month = False
 if fo_raw is not None:
     df_full, rolled_to_next_month = process_institutional_data(
-        fo_raw, cash_raw, ref_date=datetime.now()
+        fo_raw, cash_raw, ref_date=now_ist().replace(tzinfo=None)
     )
 
 with tab_plans:
@@ -1057,22 +1259,19 @@ with tab_plans:
 
     market_mode = "SIDEWAYS"
     if check_live:
-        nifty_ltp, nifty_pct, nifty_src = get_live_quote_smart("NIFTY", sym_map, UPSTOX_TOKEN)
+        market_mode, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, UPSTOX_TOKEN)
         if nifty_ltp is not None:
-            if nifty_pct >= 0.25:
-                market_mode = "BULLISH"
+            if market_mode == "BULLISH":
                 st.success(
                     f"🟢 **Market Bias: BULLISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Prioritizing **Buy / Call** Setups"
                 )
-            elif nifty_pct <= -0.25:
-                market_mode = "BEARISH"
+            elif market_mode == "BEARISH":
                 st.error(
                     f"🔴 **Market Bias: BEARISH** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Prioritizing **Sell / Put** Setups"
                 )
             else:
-                market_mode = "SIDEWAYS"
                 st.warning(
                     f"🟡 **Market Bias: SIDEWAYS / CAUTIOUS** — Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     "Trade Breakouts Only"
@@ -1190,9 +1389,9 @@ with tab_plans:
         )
 
 with tab_paper:
-    st.subheader("📝 1-Week Paper Trade Review Log (Continuous Trailing SL + Live Option Chain)")
+    st.subheader("📝 1-Week Paper Trade Review Log (Trailing SL + 3:15 PM IST Alignment Exit)")
     st.caption(
-        "Manages Profit Protection (at **+1.0%** default) and SL/Target on the **underlying stock**, "
+        "Manages Profit Protection (at **+1.0%** default), SL/Target, and **3:15 PM IST square-off** on the **underlying stock**, "
         "and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
 
@@ -1236,13 +1435,29 @@ with tab_paper:
         disabled=not protect_on,
     )
 
+    e1, e2 = st.columns([1.2, 2.8])
+    with e1:
+        eod_sqoff_on = st.toggle(
+            "🕒 Enable 3:15 PM IST Square-Off",
+            value=True,
+            key="eod_sqoff_on",
+        )
+    with e2:
+        eod_sqoff_mode = st.radio(
+            "3:15 PM Action",
+            ["Square-Off Misaligned Only", "Square-Off ALL Open Trades"],
+            horizontal=True,
+            key="eod_sqoff_mode",
+            disabled=not eod_sqoff_on,
+        )
+
     auto_refresh_paper = st.toggle(
         "⏱️ Auto-Refresh Every 60 Seconds (Keep This Tab Open)",
         value=True,
         key="paper_auto_refresh",
     )
 
-    col_up, col_clear = st.columns([3, 1])
+    col_up, col_sq, col_clear = st.columns([2.5, 1.2, 0.9])
     with col_up:
         uploaded_csv = st.file_uploader(
             "📂 Reload Saved Paper Trade CSV (from previous day)",
@@ -1267,21 +1482,60 @@ with tab_paper:
             except Exception as e:
                 st.error(f"Could not read CSV: {e}")
 
+    with col_sq:
+        st.write("")
+        st.write("")
+        if st.button("⏹️ Manual Square-Off"):
+            m_bias, _, _, _ = get_market_bias(sym_map, UPSTOX_TOKEN)
+            cnt = square_off_trades(sym_map, UPSTOX_TOKEN, eod_sqoff_mode, m_bias)
+            st.toast(f"Squared off {cnt} trade(s) ({eod_sqoff_mode}).", icon="🕒")
+            st.rerun()
+
     with col_clear:
         st.write("")
         st.write("")
-        if st.button("🗑️ Clear Paper Log"):
+        if st.button("🗑️ Clear Log"):
             st.session_state.paper_trades = []
             st.rerun()
 
     if auto_refresh_paper:
         live_paper_trade_fragment(
-            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode, trail_gap_pct
+            sym_map,
+            UPSTOX_TOKEN,
+            protect_on,
+            protect_pct,
+            protect_mode,
+            trail_gap_pct,
+            eod_sqoff_on,
+            eod_sqoff_mode,
         )
     else:
         render_paper_trade_table(
-            sym_map, UPSTOX_TOKEN, protect_on, protect_pct, protect_mode, trail_gap_pct
+            sym_map,
+            UPSTOX_TOKEN,
+            protect_on,
+            protect_pct,
+            protect_mode,
+            trail_gap_pct,
+            eod_sqoff_on,
+            eod_sqoff_mode,
         )
+
+with tab_gtt:
+    st.subheader("📋 Ready-to-Copy Upstox GTT + Trailing SL Order Sheet")
+    st.caption(
+        "Use this tab side-by-side with **pro.upstox.com** to enter your **SL Trigger**, **SL Limit**, "
+        "**Trailing Gap**, and **Targets** directly on the option contract."
+    )
+    default_delta = st.slider(
+        "Fallback ATM Option Delta (used before sufficient spot move is observed)",
+        min_value=0.30,
+        max_value=0.70,
+        value=0.50,
+        step=0.05,
+        key="gtt_default_delta",
+    )
+    render_gtt_order_sheet(sym_map, UPSTOX_TOKEN, trail_gap_pct=trail_gap_pct, default_delta=default_delta)
 
 with tab_scanner:
     if df_full.empty:
