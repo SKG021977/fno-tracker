@@ -1,3 +1,4 @@
+Here is the complete, updated code for text app.py with the pd.NA → float("nan") and pd.to_numeric(..., errors="coerce").round(2) fix applied inside process_institutional_data (along with the 4-box Upstox GTT Order Sheet, 1.5% Auto-Book Profit, 3:15 PM IST Full Square-Off, and individual manual exit buttons):
 import gzip
 import io
 import json
@@ -716,10 +717,11 @@ def process_institutional_data(
         ]
 
     near_fut["Expiry_Date"] = near_fut["XpryDt"].dt.strftime("%d-%b-%Y").fillna("-")
-    near_fut["Price_Chg_%"] = (
+    near_fut["Price_Chg_%"] = pd.to_numeric(
         (near_fut["ClsPric"] - near_fut["PrvsClsgPric"])
-        / near_fut["PrvsClsgPric"].replace(0, pd.NA)
-        * 100
+        / near_fut["PrvsClsgPric"].replace(0, float("nan"))
+        * 100,
+        errors="coerce",
     ).round(2)
 
     oi_agg = fut.groupby("TckrSymb", as_index=False).agg(
@@ -728,8 +730,9 @@ def process_institutional_data(
         Turnover_Cr=("TtlTrfVal", lambda s: round(s.sum() / 1e7, 2)),
     )
     oi_agg["Prev_OI"] = oi_agg["Total_OI"] - oi_agg["Chg_OI"]
-    oi_agg["OI_Chg_%"] = (
-        oi_agg["Chg_OI"] / oi_agg["Prev_OI"].replace(0, pd.NA) * 100
+    oi_agg["OI_Chg_%"] = pd.to_numeric(
+        oi_agg["Chg_OI"] / oi_agg["Prev_OI"].replace(0, float("nan")) * 100,
+        errors="coerce",
     ).round(2)
 
     merged = near_fut.merge(oi_agg, on="TckrSymb", how="inner")
@@ -2051,3 +2054,4 @@ with tab_news:
             with st.container(border=True):
                 st.markdown(f"**[{art['title']}]({art['link']})**")
                 st.caption(f"{art['source']}  •  {art['published']}")
+
