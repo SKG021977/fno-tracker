@@ -441,8 +441,11 @@ def enrich_with_live(
         aligns.append(get_alignment_tag(pct, side))
 
         lot_sizes.append(lot_map.get(sym.upper(), 1))
-        opt_label = row.get("Suggested_Option", "-")
-        strike, opt_type = parse_option_label(opt_label)
+        expected_type = "CE" if side == "BUY" else "PE"
+        live_ref = ltp if ltp is not None else row.get("Fut_Close")
+        strike = suggest_strike(float(live_ref)) if live_ref else None
+        opt_type = expected_type
+        opt_label = f"{strike:g} {opt_type}" if strike is not None else "-"
         exp_iso = expiry_to_iso(row.get("Expiry_Date", ""))
         inst_key = sym_map.get(sym.upper())
 
