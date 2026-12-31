@@ -169,7 +169,7 @@ def load_upstox_instruments():
         return sym_map, lot_map
 
 
-@st.cache_data(ttl=55, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def fetch_upstox_quote(instrument_key: str, token: str):
     if not token or not instrument_key:
         return None, None
@@ -401,18 +401,6 @@ def get_alignment_tag(live_pct, side: str) -> str:
         return "✅ Aligned (Bearish)" if live_pct < 0 else "⚠️ Diverging (Green)"
 
 
-def parse_option_label(opt_label: str):
-    if not opt_label or opt_label == "-":
-        return None, None
-    parts = str(opt_label).strip().split()
-    if len(parts) != 2:
-        return None, None
-    try:
-        return float(parts[0]), parts[1].upper()
-    except ValueError:
-        return None, None
-
-
 def expiry_to_iso(expiry_str: str) -> str | None:
     if not expiry_str or expiry_str == "-":
         return None
@@ -453,6 +441,10 @@ def enrich_with_live(
             o_ltp, o_iv, o_key, matched_strike = fetch_upstox_option_chain(
                 inst_key, exp_iso, strike, opt_type, token
             )
+            if o_key:
+                live_opt_ltp, _ = fetch_upstox_quote(str(o_key), token)
+                if live_opt_ltp is not None:
+                    o_ltp = live_opt_ltp
             opt_ltps.append(o_ltp)
             opt_ivs.append(o_iv)
             opt_keys.append(o_key)
@@ -588,12 +580,10 @@ def get_sector_rotation_picks(
     top_sector, top_pct = sector_scores[0]
     weak_sector, weak_pct = sector_scores[-1]
 
-    # Primary: match EOD institutional buildup
     top_buy_pool = full_clean_df[
         (full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector]))
         & (full_clean_df["Buildup"] == "Long Buildup")
     ]
-    # Fallback: if the sector reversed live today, take any non-banned stock from that sector
     if top_buy_pool.empty:
         top_buy_pool = full_clean_df[full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector])]
 
@@ -658,7 +648,7 @@ def log_paper_trade(row: dict, side: str, market_bias: str):
     st.session_state.paper_trades.append(trade)
     opt_msg = f" | Opt ₹{opt_entry_val:,.2f} (Lot {lot_size})" if opt_entry_val is not None else ""
     st.toast(
-        f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}) @ ₹{entry_price:,.2f}{opt_msg}",
+        f"Logged Paper {side}: {row['Symbol']} ({trade['Option']} | {trade['Expiry_Date']}){opt_msg}",
         icon="📝",
     )
     st.rerun()
@@ -926,8 +916,6 @@ def render_paper_trade_table(
     wins = 0
     losses = 0
     open_count = 0
-    total_pnl_rs = 0.0
-    total_pnl_pct = 0.0
     total_opt_pnl_rs = 0.0
     total_trade_val_rs = 0.0
     has_any_opt = False
@@ -990,24 +978,20 @@ def render_paper_trade_table(
                 is_closed = True
 
         if is_closed:
-            eval_price = float(exit_raw)
             auto_status = status_saved
-            if side == "BUY":
-                pnl_rs = round(eval_price - entry, 2)
-                pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
-            else:
-                pnl_rs = round(entry - eval_price, 2)
-                pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
-            if pnl_rs > 0:
+            pnl_ref = (
+                (opt_ltp - opt_entry)
+                if (opt_entry is not None and opt_ltp is not None)
+                else ((float(exit_raw) - entry) if side == "BUY" else (entry - float(exit_raw)))
+            )
+            if pnl_ref > 0:
                 wins += 1
-            elif pnl_rs < 0:
+            elif pnl_ref < 0:
                 losses += 1
         else:
-            eval_price = live_price
             if side == "BUY":
                 if live_price > peak_price:
                     peak_price = live_price
-
                 peak_gain_pct = ((peak_price - entry) / entry) * 100 if entry else 0.0
                 live_gain_pct = ((live_price - entry) / entry) * 100 if entry else 0.0
                 be_triggered = False
@@ -1018,14 +1002,7 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(live_price, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = live_price
                         wins += 1
-                        pnl_rs = round(eval_price - entry, 2)
-                        pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
-                        t["Stop_Loss"] = round(sl, 2)
-                        t["Peak_Price"] = round(peak_price, 2)
-                        t["Trailing_Active"] = trailing_active
-                        t["Status"] = auto_status
                         is_closed = True
                     elif protect_mode == "Continuous Trail SL (Follows Profit)":
                         trailing_active = True
@@ -1049,7 +1026,6 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(live_price, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = live_price
                         wins += 1
                         is_closed = True
                     elif live_price <= sl:
@@ -1065,7 +1041,6 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(sl, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = sl
                         is_closed = True
                     else:
                         if trailing_active and sl > entry:
@@ -1076,13 +1051,9 @@ def render_paper_trade_table(
                             auto_status = "🟡 Open"
                         open_count += 1
                         open_indices.append(i)
-
-                    pnl_rs = round(eval_price - entry, 2)
-                    pnl_pct = round(((eval_price - entry) / entry) * 100, 2) if entry else 0.0
             else:
                 if live_price < peak_price:
                     peak_price = live_price
-
                 peak_gain_pct = ((entry - peak_price) / entry) * 100 if entry else 0.0
                 live_gain_pct = ((entry - live_price) / entry) * 100 if entry else 0.0
                 be_triggered = False
@@ -1093,14 +1064,7 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(live_price, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = live_price
                         wins += 1
-                        pnl_rs = round(entry - eval_price, 2)
-                        pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
-                        t["Stop_Loss"] = round(sl, 2)
-                        t["Peak_Price"] = round(peak_price, 2)
-                        t["Trailing_Active"] = trailing_active
-                        t["Status"] = auto_status
                         is_closed = True
                     elif protect_mode == "Continuous Trail SL (Follows Profit)":
                         trailing_active = True
@@ -1124,7 +1088,6 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(live_price, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = live_price
                         wins += 1
                         is_closed = True
                     elif live_price >= sl:
@@ -1140,7 +1103,6 @@ def render_paper_trade_table(
                         t["Exit_Price"] = round(sl, 2)
                         if opt_ltp is not None:
                             t["Option_Exit"] = round(opt_ltp, 2)
-                        eval_price = sl
                         is_closed = True
                     else:
                         if trailing_active and sl < entry:
@@ -1151,9 +1113,6 @@ def render_paper_trade_table(
                             auto_status = "🟡 Open"
                         open_count += 1
                         open_indices.append(i)
-
-                    pnl_rs = round(entry - eval_price, 2)
-                    pnl_pct = round(((entry - eval_price) / entry) * 100, 2) if entry else 0.0
 
             t["Stop_Loss"] = round(sl, 2)
             t["Peak_Price"] = round(peak_price, 2)
@@ -1166,13 +1125,13 @@ def render_paper_trade_table(
             total_trade_val_rs += trade_val_rs
 
         opt_pnl_rs = None
-        if opt_entry is not None and opt_ltp is not None:
+        opt_pnl_pct = None
+        if opt_entry is not None and opt_entry > 0 and opt_ltp is not None:
             opt_pnl_rs = round((opt_ltp - opt_entry) * lot_size, 2)
+            opt_pnl_pct = round(((opt_ltp - opt_entry) / opt_entry) * 100, 2)
             total_opt_pnl_rs += opt_pnl_rs
             has_any_opt = True
 
-        total_pnl_rs += pnl_rs
-        total_pnl_pct += pnl_pct
         rows.append(
             {
                 "#": i + 1,
@@ -1182,17 +1141,10 @@ def render_paper_trade_table(
                 "Expiry": t.get("Expiry_Date", "-"),
                 "Lot": lot_size,
                 "Opt_Entry": opt_entry,
-                "Trade_Value_₹": trade_val_rs,
                 "Opt_LTP": opt_ltp,
+                "Trade_Value_₹": trade_val_rs,
                 "Opt_P&L_₹": opt_pnl_rs,
-                "Entry": entry,
-                "Live_LTP": live_price,
-                "Peak": peak_price,
-                "Stop_Loss": round(sl, 2),
-                "Target_1": t1,
-                "Target_2": t2,
-                "P&L_₹": pnl_rs,
-                "P&L_%": pnl_pct,
+                "Opt_P&L_%": opt_pnl_pct,
                 "Status": auto_status,
                 "Feed": src,
             }
@@ -1201,12 +1153,11 @@ def render_paper_trade_table(
     closed_count = wins + losses
     win_rate = round((wins / closed_count) * 100, 1) if closed_count > 0 else 0.0
 
-    m1, m2, m3, m4, m5 = st.columns(5)
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Total Logged", len(rows))
     m2.metric("Open / Closed", f"{open_count} / {closed_count}")
     m3.metric("Wins / Losses", f"{wins} / {losses}")
-    m4.metric("Spot P&L (1 sh)", f"₹{total_pnl_rs:+,.2f} ({total_pnl_pct:+.2f}%)")
-    m5.metric(
+    m4.metric(
         "Option P&L (1 lot)",
         f"₹{total_opt_pnl_rs:+,.2f}" if has_any_opt else "—",
     )
@@ -1219,39 +1170,41 @@ def render_paper_trade_table(
         "Expiry": "—",
         "Lot": None,
         "Opt_Entry": None,
-        "Trade_Value_₹": round(total_trade_val_rs, 2) if has_any_opt else None,
         "Opt_LTP": None,
+        "Trade_Value_₹": round(total_trade_val_rs, 2) if has_any_opt else None,
         "Opt_P&L_₹": round(total_opt_pnl_rs, 2) if has_any_opt else None,
-        "Entry": None,
-        "Live_LTP": None,
-        "Peak": None,
-        "Stop_Loss": None,
-        "Target_1": None,
-        "Target_2": None,
-        "P&L_₹": round(total_pnl_rs, 2),
-        "P&L_%": round(total_pnl_pct, 2),
+        "Opt_P&L_%": None,
         "Status": f"Win Rate: {win_rate}%",
         "Feed": "—",
     }
-    paper_df = pd.DataFrame(rows + [summary_row])
+    paper_df = pd.DataFrame(rows + [summary_row])[
+        [
+            "#",
+            "Symbol",
+            "Side",
+            "Option",
+            "Expiry",
+            "Lot",
+            "Opt_Entry",
+            "Opt_LTP",
+            "Trade_Value_₹",
+            "Opt_P&L_₹",
+            "Opt_P&L_%",
+            "Status",
+            "Feed",
+        ]
+    ]
 
     styled_df = paper_df.style.map(
-        highlight_pnl, subset=["P&L_₹", "P&L_%", "Opt_P&L_₹"]
+        highlight_pnl, subset=["Opt_P&L_₹", "Opt_P&L_%"]
     ).format(
         {
             "Lot": lambda x: f"{int(x)}" if pd.notna(x) else "—",
             "Opt_Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Trade_Value_₹": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Opt_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Trade_Value_₹": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
             "Opt_P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
-            "Entry": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Live_LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Peak": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Stop_Loss": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Target_1": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "Target_2": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-            "P&L_₹": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
-            "P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
+            "Opt_P&L_%": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
         }
     )
 
@@ -1375,9 +1328,10 @@ def render_smart_plans(
                 st.success(f"**Strongest Sector:** {top_sec[0]} ({top_sec[1]:+.2f}%)")
                 if not rot_buy.empty:
                     b = rot_buy.iloc[0]
+                    opt_p = f"₹{b['Option_LTP']:,.2f}" if pd.notna(b.get("Option_LTP")) else "—"
                     st.write(
                         f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — {b.get('Setup_Type', '')}\n\n"
-                        f"LTP ₹{b['Live_LTP']:,.2f} ({b['Live_Chg_%']:+.2f}%) | OI {b['OI_Chg_%']:+.2f}%"
+                        f"Option LTP: **{opt_p}** | Lot: **{b.get('Lot_Size', 1)}** | OI {b['OI_Chg_%']:+.2f}%"
                     )
                     if st.button(f"📝 Paper BUY {b['Symbol']}", key=f"rot_buy_{b['Symbol']}"):
                         log_paper_trade(b.to_dict(), "BUY", market_mode)
@@ -1388,9 +1342,10 @@ def render_smart_plans(
                 st.error(f"**Weakest Sector:** {weak_sec[0]} ({weak_sec[1]:+.2f}%)")
                 if not rot_sell.empty:
                     s = rot_sell.iloc[0]
+                    opt_p = f"₹{s['Option_LTP']:,.2f}" if pd.notna(s.get("Option_LTP")) else "—"
                     st.write(
                         f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — {s.get('Setup_Type', '')}\n\n"
-                        f"LTP ₹{s['Live_LTP']:,.2f} ({s['Live_Chg_%']:+.2f}%) | OI {s['OI_Chg_%']:+.2f}%"
+                        f"Option LTP: **{opt_p}** | Lot: **{s.get('Lot_Size', 1)}** | OI {s['OI_Chg_%']:+.2f}%"
                     )
                     if st.button(f"📝 Paper SELL {s['Symbol']}", key=f"rot_sell_{s['Symbol']}"):
                         log_paper_trade(s.to_dict(), "SELL", market_mode)
@@ -1422,34 +1377,22 @@ def render_smart_plans(
 
     plan_cols = [
         "Symbol",
-        "Fut_Close",
-        "OI_Chg_%",
-        "DELIV_PER",
-        "Entry_Trigger",
-        "Stop_Loss",
-        "Target_1",
-        "Target_2",
         "Suggested_Option",
         "Expiry_Date",
+        "OI_Chg_%",
+        "DELIV_PER",
     ]
     if check_live:
         plan_cols = [
             "Symbol",
             "Setup_Type",
-            "Live_LTP",
-            "Live_Chg_%",
-            "Live_Vol",
-            "Live_Alignment",
-            "Live_Status",
             "Suggested_Option",
             "Expiry_Date",
             "Option_LTP",
             "Option_IV_%",
             "Lot_Size",
-            "Entry_Trigger",
-            "Stop_Loss",
-            "Target_1",
-            "Target_2",
+            "Live_Alignment",
+            "Live_Status",
             "OI_Chg_%",
             "DELIV_PER",
             "Feed",
@@ -1578,14 +1521,12 @@ def render_gtt_order_sheet(
         if opt_ltp is None:
             opt_ltp = opt_entry
 
-        # Live Option P&L calculation
         live_pnl_rs = None
         live_pnl_pct = None
         if opt_entry is not None and opt_entry > 0 and opt_ltp is not None:
             live_pnl_rs = round((opt_ltp - opt_entry) * lot, 2)
             live_pnl_pct = round(((opt_ltp - opt_entry) / opt_entry) * 100, 2)
 
-        # Dynamic delta estimate once spot moves >= 0.5% in favor
         delta_est = default_delta
         if opt_entry is not None and opt_ltp is not None:
             spot_move = (live_spot - entry_spot) if side == "BUY" else (entry_spot - live_spot)
@@ -1716,7 +1657,7 @@ st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
     "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 35 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
-    "and tracks paper trades with Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits, Upstox GTT 4-Box Quick Copy Cards & 60s Auto-Refresh."
+    "and tracks option-only paper trades with synced Upstox LTP (15s cache), Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits & GTT Quick Copy Cards."
 )
 
 with st.sidebar:
@@ -1871,7 +1812,7 @@ with tab_paper:
     st.subheader("📝 1-Week Paper Trade Review Log (Auto-Book Profit + 3:15 PM IST Exit)")
     st.caption(
         "Manages Profit Protection (defaults to **Auto-Book Profit at +1.5%**), SL/Target, and **3:15 PM IST Full Square-Off** "
-        "on the **underlying stock**, and tracks live **Option Premium P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
+        "on the **underlying stock**, and displays **Option-only P&L (`(Opt_LTP - Opt_Entry) × Lot_Size`)**."
     )
 
     p1, p2, p3 = st.columns([1.2, 1.4, 1.4])
