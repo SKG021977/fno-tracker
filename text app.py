@@ -39,6 +39,7 @@ SECTOR_MAP = {
         "BAJFINANCE",
         "SHRIRAMFIN",
     ],
+    "Capital Markets": ["BSE", "CDSL", "MCX", "ANGELONE"],
     "IT & Tech": ["TCS", "INFY", "TECHM", "WIPRO", "HCLTECH"],
     "Auto": ["ASHOKLEY", "M&M", "EICHERMOT", "BAJAJ-AUTO", "MARUTI"],
     "Pharma & Healthcare": ["SUNPHARMA", "CIPLA", "DRREDDY", "APOLLOHOSP", "MAXHEALTH"],
@@ -206,9 +207,9 @@ def fetch_upstox_quote(instrument_key: str, token: str):
         return None, None
 
 
-@st.cache_data(ttl=55, show_spinner=False)
+@st.cache_data(ttl=45, show_spinner=False)
 def fetch_upstox_quotes_batch(instrument_keys: tuple[str, ...], token: str) -> dict:
-    """Fetches LTP, % change, and live intraday volume for multiple stocks in one Upstox call."""
+    """Fetches LTP, % change, VWAP (average_price), OHLC, and live volume in one Upstox call."""
     if not token or not instrument_keys:
         return {}
     url = "https://api.upstox.com/v2/market-quote/quotes"
@@ -217,33 +218,49 @@ def fetch_upstox_quotes_batch(instrument_keys: tuple[str, ...], token: str) -> d
         "Authorization": f"Bearer {token}",
     }
     try:
-        resp = requests.get(
-            url,
-            headers=headers,
-            params={"instrument_key": ",".join(instrument_keys)},
-            timeout=12,
-        )
-        if resp.status_code != 200:
-            return {}
-        data = resp.json().get("data", {})
         out = {}
-        for _, q in data.items():
-            inst_key = q.get("instrument_token")
-            ltp = q.get("last_price")
-            if not inst_key or ltp is None:
+        # Chunk at 250 keys for safety against URL length limits
+        for start in range(0, len(instrument_keys), 250):
+            chunk = instrument_keys[start : start + 250]
+            resp = requests.get(
+                url,
+                headers=headers,
+                params={"instrument_key": ",".join(chunk)},
+                timeout=15,
+            )
+            if resp.status_code != 200:
                 continue
-            ltp = float(ltp)
-            net_chg = q.get("net_change")
-            ohlc = q.get("ohlc", {}) or {}
-            prev_close = ohlc.get("close")
-            if net_chg is not None and float(net_chg) != 0 and (ltp - float(net_chg)) != 0:
-                pct = round((float(net_chg) / (ltp - float(net_chg))) * 100, 2)
-            elif prev_close and float(prev_close) > 0:
-                pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
-            else:
-                pct = 0.0
-            vol = int(q.get("volume", 0) or 0)
-            out[inst_key] = {"ltp": round(ltp, 2), "pct": pct, "volume": vol}
+            data = resp.json().get("data", {})
+            for _, q in data.items():
+                inst_key = q.get("instrument_token")
+                ltp = q.get("last_price")
+                if not inst_key or ltp is None:
+                    continue
+                ltp = float(ltp)
+                net_chg = q.get("net_change")
+                ohlc = q.get("ohlc", {}) or {}
+                prev_close = ohlc.get("close")
+                if net_chg is not None and float(net_chg) != 0 and (ltp - float(net_chg)) != 0:
+                    pct = round((float(net_chg) / (ltp - float(net_chg))) * 100, 2)
+                elif prev_close and float(prev_close) > 0:
+                    pct = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
+                else:
+                    pct = 0.0
+                vol = int(q.get("volume", 0) or 0)
+                vwap = q.get("average_price")
+                vwap_val = round(float(vwap), 2) if vwap else None
+                open_p = float(ohlc["open"]) if ohlc.get("open") else None
+                high_p = float(ohlc["high"]) if ohlc.get("high") else None
+                low_p = float(ohlc["low"]) if ohlc.get("low") else None
+                out[inst_key] = {
+                    "ltp": round(ltp, 2),
+                    "pct": pct,
+                    "volume": vol,
+                    "vwap": vwap_val,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                }
         return out
     except Exception:
         return {}
@@ -401,6 +418,41 @@ def get_alignment_tag(live_pct, side: str) -> str:
         return "✅ Aligned (Bearish)" if live_pct < 0 else "⚠️ Diverging (Green)"
 
 
+def evaluate_vwap_trend(ltp, vwap, open_p, high_p, low_p, side: str) -> tuple[str, float]:
+    """Scores VWAP alignment and Open≈Low / Open≈High trend quality."""
+    if ltp is None or vwap is None or vwap <= 0:
+        return "—", 0.0
+    score = 0.0
+    tags = []
+    if side == "BUY":
+        if ltp > vwap:
+            score += 6.0
+            tags.append("Above VWAP")
+        else:
+            score -= 6.0
+            tags.append("Below VWAP")
+        if open_p and low_p and open_p > 0 and abs(open_p - low_p) / open_p <= 0.004:
+            score += 4.0
+            tags.append("O≈L")
+        if high_p and high_p > 0 and (high_p - ltp) / high_p <= 0.005:
+            score += 3.0
+            tags.append("Near High")
+    else:
+        if ltp < vwap:
+            score += 6.0
+            tags.append("Below VWAP")
+        else:
+            score -= 6.0
+            tags.append("Above VWAP")
+        if open_p and high_p and open_p > 0 and abs(high_p - open_p) / open_p <= 0.004:
+            score += 4.0
+            tags.append("O≈H")
+        if low_p and low_p > 0 and (ltp - low_p) / low_p <= 0.005:
+            score += 3.0
+            tags.append("Near Low")
+    return " • ".join(tags), score
+
+
 def expiry_to_iso(expiry_str: str) -> str | None:
     if not expiry_str or expiry_str == "-":
         return None
@@ -489,8 +541,9 @@ def rank_live_top_3(
     lot_map: dict,
     token: str,
     aligned_only: bool = True,
+    vwap_only: bool = True,
 ) -> pd.DataFrame:
-    """Scores EOD institutional pool using live Upstox price + volume and returns Top 3."""
+    """Scores full non-banned F&O pool using live Upstox price, VWAP, Open≈Low/High & volume."""
     if pool_df.empty:
         return pool_df
 
@@ -499,15 +552,18 @@ def rank_live_top_3(
     batch = fetch_upstox_quotes_batch(tuple(dict.fromkeys(keys)), token) if token else {}
 
     ltps, pcts, vols, srcs, statuses, aligns, setups = [], [], [], [], [], [], []
+    vwap_tags, vwap_scores = [], []
     for _, row in df.iterrows():
         sym = row["Symbol"]
         ikey = sym_map.get(sym.upper())
         q = batch.get(ikey) if ikey else None
         if q:
             ltp, pct, vol, src = q["ltp"], q["pct"], q["volume"], "Upstox"
+            vwap, open_p, high_p, low_p = q["vwap"], q["open"], q["high"], q["low"]
         else:
             ltp, pct, src = get_live_quote_smart(sym, sym_map, token)
             vol = 0
+            vwap = open_p = high_p = low_p = None
         ltps.append(ltp)
         pcts.append(pct)
         vols.append(vol)
@@ -517,6 +573,9 @@ def rank_live_top_3(
         )
         aligns.append(get_alignment_tag(pct, side))
         setups.append(tag_setup_type(row, side))
+        v_tag, v_score = evaluate_vwap_trend(ltp, vwap, open_p, high_p, low_p, side)
+        vwap_tags.append(v_tag)
+        vwap_scores.append(v_score)
 
     df["Live_LTP"] = ltps
     df["Live_Chg_%"] = pcts
@@ -525,26 +584,35 @@ def rank_live_top_3(
     df["Live_Status"] = statuses
     df["Live_Alignment"] = aligns
     df["Setup_Type"] = setups
+    df["VWAP_Status"] = vwap_tags
+    df["VWAP_Score"] = vwap_scores
 
     if aligned_only:
         if side == "BUY":
             valid = df[
-                (df["Live_Chg_%"].fillna(-99) > 0)
+                (df["Live_Chg_%"].fillna(-99) > 0.25)
                 & (~df["Live_Status"].str.contains("Stop-Loss Hit", na=False))
             ]
         else:
             valid = df[
-                (df["Live_Chg_%"].fillna(99) < 0)
+                (df["Live_Chg_%"].fillna(99) < -0.25)
                 & (~df["Live_Status"].str.contains("Stop-Loss Hit", na=False))
             ]
         if not valid.empty:
             df = valid.copy()
+
+    if vwap_only:
+        target_vwap = "Above VWAP" if side == "BUY" else "Below VWAP"
+        v_valid = df[df["VWAP_Status"].str.contains(target_vwap, na=False)]
+        if not v_valid.empty:
+            df = v_valid.copy()
 
     dir_mult = 1.0 if side == "BUY" else -1.0
     df["Live_Score"] = (
         df["OI_Chg_%"].fillna(0) * 0.4
         + df["DELIV_PER"].fillna(0) * 0.2
         + (df["Live_Chg_%"].fillna(0) * dir_mult) * 10.0
+        + df["VWAP_Score"].fillna(0)
     ).round(2)
 
     top3 = df.sort_values(["Live_Score", "Live_Vol"], ascending=[False, False]).head(3).copy()
@@ -595,12 +663,16 @@ def get_sector_rotation_picks(
         weak_sell_pool = full_clean_df[full_clean_df["Symbol"].isin(SECTOR_MAP[weak_sector])]
 
     best_buy = (
-        rank_live_top_3(top_buy_pool, "BUY", sym_map, lot_map, token, aligned_only=True).head(1)
+        rank_live_top_3(
+            top_buy_pool, "BUY", sym_map, lot_map, token, aligned_only=True, vwap_only=True
+        ).head(1)
         if not top_buy_pool.empty
         else pd.DataFrame()
     )
     best_sell = (
-        rank_live_top_3(weak_sell_pool, "SELL", sym_map, lot_map, token, aligned_only=True).head(1)
+        rank_live_top_3(
+            weak_sell_pool, "SELL", sym_map, lot_map, token, aligned_only=True, vwap_only=True
+        ).head(1)
         if not weak_sell_pool.empty
         else pd.DataFrame()
     )
@@ -1278,6 +1350,7 @@ def render_smart_plans(
     token: str,
     check_live: bool,
     aligned_only: bool,
+    vwap_only: bool,
     market_mode: str,
 ):
     open_slots = count_open_paper_trades()
@@ -1331,7 +1404,7 @@ def render_smart_plans(
                     opt_p = f"₹{b['Option_LTP']:,.2f}" if pd.notna(b.get("Option_LTP")) else "—"
                     st.write(
                         f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — {b.get('Setup_Type', '')}\n\n"
-                        f"Option LTP: **{opt_p}** | Lot: **{b.get('Lot_Size', 1)}** | OI {b['OI_Chg_%']:+.2f}%"
+                        f"Option LTP: **{opt_p}** | Lot: **{b.get('Lot_Size', 1)}** | {b.get('VWAP_Status', '—')}"
                     )
                     if st.button(f"📝 Paper BUY {b['Symbol']}", key=f"rot_buy_{b['Symbol']}"):
                         log_paper_trade(b.to_dict(), "BUY", market_mode)
@@ -1345,35 +1418,28 @@ def render_smart_plans(
                     opt_p = f"₹{s['Option_LTP']:,.2f}" if pd.notna(s.get("Option_LTP")) else "—"
                     st.write(
                         f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — {s.get('Setup_Type', '')}\n\n"
-                        f"Option LTP: **{opt_p}** | Lot: **{s.get('Lot_Size', 1)}** | OI {s['OI_Chg_%']:+.2f}%"
+                        f"Option LTP: **{opt_p}** | Lot: **{s.get('Lot_Size', 1)}** | {s.get('VWAP_Status', '—')}"
                     )
                     if st.button(f"📝 Paper SELL {s['Symbol']}", key=f"rot_sell_{s['Symbol']}"):
                         log_paper_trade(s.to_dict(), "SELL", market_mode)
                 else:
                     st.caption("No stock in this sector clears your filters right now.")
 
-    def pick_top_pool(buildup_type: str, n: int = 35):
-        sub = clean_df[
-            (clean_df["Buildup"] == buildup_type)
-            & (clean_df["DELIV_PER"] >= 50)
-            & (clean_df["OI_Chg_%"] >= 2.0)
-        ]
-        if len(sub) < n:
-            sub = clean_df[(clean_df["Buildup"] == buildup_type) & (clean_df["DELIV_PER"] >= 45)]
-        if len(sub) < n:
-            sub = clean_df[clean_df["Buildup"] == buildup_type]
-        return sub.sort_values(["OI_Chg_%", "DELIV_PER"], ascending=[False, False]).head(n)
-
-    sell_pool = pick_top_pool("Short Buildup", n=35)
-    buy_pool = pick_top_pool("Long Buildup", n=35)
+    # Full non-banned F&O pool so big intraday Vol Shockers & day-1 movers are never missed
+    sell_pool = clean_df.copy()
+    buy_pool = clean_df.copy()
 
     if check_live:
-        with st.spinner("Scanning Top 35 institutional pool with live Upstox quotes & volume..."):
-            top_sell = rank_live_top_3(sell_pool, "SELL", sym_map, lot_map, token, aligned_only)
-            top_buy = rank_live_top_3(buy_pool, "BUY", sym_map, lot_map, token, aligned_only)
+        with st.spinner("Scanning all non-banned F&O stocks with live Upstox quotes, VWAP & volume..."):
+            top_sell = rank_live_top_3(
+                sell_pool, "SELL", sym_map, lot_map, token, aligned_only, vwap_only
+            )
+            top_buy = rank_live_top_3(
+                buy_pool, "BUY", sym_map, lot_map, token, aligned_only, vwap_only
+            )
     else:
-        top_sell = sell_pool.head(3)
-        top_buy = buy_pool.head(3)
+        top_sell = sell_pool[sell_pool["Buildup"] == "Short Buildup"].head(3)
+        top_buy = buy_pool[buy_pool["Buildup"] == "Long Buildup"].head(3)
 
     plan_cols = [
         "Symbol",
@@ -1391,6 +1457,7 @@ def render_smart_plans(
             "Option_LTP",
             "Option_IV_%",
             "Lot_Size",
+            "VWAP_Status",
             "Live_Alignment",
             "Live_Status",
             "OI_Chg_%",
@@ -1448,7 +1515,7 @@ def render_smart_plans(
 
     st.caption(
         f"Legend: **✅ EOD + Live** = Strict EOD Buildup + ≥50% Delivery + ≥2% OI  |  "
-        f"**🔁 Live Reversal** = Live Momentum / Wider Pool  •  "
+        f"**🔁 Live Reversal** = Full-Scan Live Momentum  |  **O≈L / O≈H** = Clean Trend Open  •  "
         f"Updated: **{now_ist().strftime('%I:%M:%S %p IST')}**"
     )
 
@@ -1462,10 +1529,19 @@ def live_smart_plans_fragment(
     token: str,
     check_live: bool,
     aligned_only: bool,
+    vwap_only: bool,
     market_mode: str,
 ):
     render_smart_plans(
-        clean_df, full_clean_df, sym_map, lot_map, token, check_live, aligned_only, market_mode
+        clean_df,
+        full_clean_df,
+        sym_map,
+        lot_map,
+        token,
+        check_live,
+        aligned_only,
+        vwap_only,
+        market_mode,
     )
 
 
@@ -1656,7 +1732,7 @@ def live_gtt_order_sheet_fragment(
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 35 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
+    "auto-rolls to next month expiry after the 20th, scans all non-banned F&O stocks live with Upstox VWAP + Open≈Low/High + Sector Rotation Spotlight, "
     "and tracks option-only paper trades with synced Upstox LTP (15s cache), Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits & GTT Quick Copy Cards."
 )
 
@@ -1767,16 +1843,22 @@ with tab_plans:
             allowed_syms = {sym for sec in selected_sectors for sym in SECTOR_MAP[sec]}
             clean = clean[clean["Symbol"].isin(allowed_syms)].copy()
 
-        c_t1, c_t2 = st.columns(2)
+        c_t1, c_t2, c_t3 = st.columns(3)
         with c_t1:
             aligned_only = st.toggle(
-                "🔥 Aligned Live Movers Only (Dynamic Top 3)",
+                "🔥 Aligned Live Movers Only",
                 value=True,
                 key="plans_aligned_only",
             )
         with c_t2:
+            vwap_only = st.toggle(
+                "📊 VWAP Trend Filter Only",
+                value=True,
+                key="plans_vwap_only",
+            )
+        with c_t3:
             auto_refresh_plans = st.toggle(
-                "⏱️ Auto-Refresh Plans Every 60 Seconds",
+                "⏱️ Auto-Refresh (60s)",
                 value=True,
                 key="plans_auto_refresh",
             )
@@ -1790,6 +1872,7 @@ with tab_plans:
                 UPSTOX_TOKEN,
                 check_live,
                 aligned_only,
+                vwap_only,
                 "SIDEWAYS",
             )
         else:
@@ -1801,6 +1884,7 @@ with tab_plans:
                 UPSTOX_TOKEN,
                 check_live,
                 aligned_only,
+                vwap_only,
                 "SIDEWAYS",
             )
 
