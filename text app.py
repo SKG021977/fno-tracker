@@ -123,6 +123,58 @@ def load_participant_oi(date_obj: datetime):
     return df
 
 
+def get_fii_ls_summary(part_oi_df: pd.DataFrame | None) -> str:
+    """Computes FII Index Futures Long-Short Ratio from fao_participant_oi CSV."""
+    if part_oi_df is None or part_oi_df.empty or "Client Type" not in part_oi_df.columns:
+        return "FII OI: N/A"
+    try:
+        fii = part_oi_df[part_oi_df["Client Type"].str.upper() == "FII"]
+        if fii.empty:
+            return "FII OI: N/A"
+        row = fii.iloc[0]
+        lng = float(pd.to_numeric(row.get("Future Index Long", 0), errors="coerce") or 0)
+        sht = float(pd.to_numeric(row.get("Future Index Short", 0), errors="coerce") or 0)
+        total = lng + sht
+        if total <= 0:
+            return "FII OI: N/A"
+        long_pct = (lng / total) * 100
+        net = int(lng - sht)
+        return f"FII Index Long: **{long_pct:.1f}%** ({net:+,d} net)"
+    except Exception:
+        return "FII OI: N/A"
+
+
+def elapsed_market_minutes() -> int:
+    """Minutes elapsed since 9:15 AM IST (clamped between 15 and 375 for RVOL scaling)."""
+    now = now_ist()
+    open_dt = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    close_dt = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    if now < open_dt:
+        return 375
+    if now >= close_dt:
+        return 375
+    mins = int((now - open_dt).total_seconds() // 60)
+    return max(15, min(375, mins))
+
+
+def compute_rvol(live_vol: int, prev_vol: float) -> tuple[float, str, float]:
+    """Calculates pace-adjusted Relative Volume (RVOL) vs yesterday's cash volume."""
+    if not live_vol or not prev_vol or prev_vol <= 0:
+        return 0.0, "—", 0.0
+    mins = elapsed_market_minutes()
+    expected_vol = prev_vol * (mins / 375.0)
+    if expected_vol <= 0:
+        return 0.0, "—", 0.0
+    rvol = round(live_vol / expected_vol, 2)
+    if rvol >= 2.0:
+        return rvol, f"🔥 {rvol:.1f}x", 8.0
+    elif rvol >= 1.5:
+        return rvol, f"⚡ {rvol:.1f}x", 5.0
+    elif rvol >= 1.0:
+        return rvol, f"{rvol:.1f}x", 1.5
+    return rvol, f"{rvol:.1f}x", 0.0
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_ban_list():
     url = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
@@ -219,7 +271,6 @@ def fetch_upstox_quotes_batch(instrument_keys: tuple[str, ...], token: str) -> d
     }
     try:
         out = {}
-        # Chunk at 250 keys for safety against URL length limits
         for start in range(0, len(instrument_keys), 250):
             chunk = instrument_keys[start : start + 250]
             resp = requests.get(
@@ -543,7 +594,7 @@ def rank_live_top_3(
     aligned_only: bool = True,
     vwap_only: bool = True,
 ) -> pd.DataFrame:
-    """Scores full non-banned F&O pool using live Upstox price, VWAP, Open≈Low/High & volume."""
+    """Scores full non-banned F&O pool using live Upstox price, RVOL, VWAP, Open≈Low/High & volume."""
     if pool_df.empty:
         return pool_df
 
@@ -553,6 +604,7 @@ def rank_live_top_3(
 
     ltps, pcts, vols, srcs, statuses, aligns, setups = [], [], [], [], [], [], []
     vwap_tags, vwap_scores = [], []
+    rvol_vals, rvol_tags, rvol_scores = [], [], []
     for _, row in df.iterrows():
         sym = row["Symbol"]
         ikey = sym_map.get(sym.upper())
@@ -576,6 +628,11 @@ def rank_live_top_3(
         v_tag, v_score = evaluate_vwap_trend(ltp, vwap, open_p, high_p, low_p, side)
         vwap_tags.append(v_tag)
         vwap_scores.append(v_score)
+        prev_vol = float(row.get("Prev_Vol", 0) or 0)
+        rv, rv_tag, rv_score = compute_rvol(vol, prev_vol)
+        rvol_vals.append(rv)
+        rvol_tags.append(rv_tag)
+        rvol_scores.append(rv_score)
 
     df["Live_LTP"] = ltps
     df["Live_Chg_%"] = pcts
@@ -586,6 +643,9 @@ def rank_live_top_3(
     df["Setup_Type"] = setups
     df["VWAP_Status"] = vwap_tags
     df["VWAP_Score"] = vwap_scores
+    df["RVOL_Num"] = rvol_vals
+    df["RVOL"] = rvol_tags
+    df["RVOL_Score"] = rvol_scores
 
     if aligned_only:
         if side == "BUY":
@@ -613,9 +673,10 @@ def rank_live_top_3(
         + df["DELIV_PER"].fillna(0) * 0.2
         + (df["Live_Chg_%"].fillna(0) * dir_mult) * 10.0
         + df["VWAP_Score"].fillna(0)
+        + df["RVOL_Score"].fillna(0)
     ).round(2)
 
-    top3 = df.sort_values(["Live_Score", "Live_Vol"], ascending=[False, False]).head(3).copy()
+    top3 = df.sort_values(["Live_Score", "RVOL_Num", "Live_Vol"], ascending=[False, False, False]).head(3).copy()
     return enrich_with_live(top3, side, sym_map, lot_map, token)
 
 
@@ -853,16 +914,25 @@ def process_institutional_data(
         eq = cash_df[cash_df["SERIES"] == "EQ"].copy()
         eq["DELIV_PER"] = pd.to_numeric(eq.get("DELIV_PER", 0), errors="coerce").fillna(0)
         eq["DELIV_QTY"] = pd.to_numeric(eq.get("DELIV_QTY", 0), errors="coerce").fillna(0)
+        vol_col = "TTL_TRD_QNTY" if "TTL_TRD_QNTY" in eq.columns else None
+        if vol_col:
+            eq["Prev_Vol"] = pd.to_numeric(eq[vol_col], errors="coerce").fillna(0)
+        else:
+            eq["Prev_Vol"] = 0
         merged = merged.merge(
-            eq[["SYMBOL", "DELIV_PER", "DELIV_QTY"]].rename(columns={"SYMBOL": "TckrSymb"}),
+            eq[["SYMBOL", "DELIV_PER", "DELIV_QTY", "Prev_Vol"]].rename(
+                columns={"SYMBOL": "TckrSymb"}
+            ),
             on="TckrSymb",
             how="left",
         )
     else:
         merged["DELIV_PER"] = 0.0
         merged["DELIV_QTY"] = 0
+        merged["Prev_Vol"] = 0
 
     merged["DELIV_PER"] = merged["DELIV_PER"].fillna(0).round(2)
+    merged["Prev_Vol"] = merged["Prev_Vol"].fillna(0)
     merged = merged.rename(columns={"TckrSymb": "Symbol", "ClsPric": "Fut_Close"})
 
     merged[["Entry_Trigger", "Stop_Loss", "Target_1", "Target_2", "Suggested_Option"]] = merged.apply(
@@ -876,6 +946,7 @@ def process_institutional_data(
         "Price_Chg_%",
         "OI_Chg_%",
         "DELIV_PER",
+        "Prev_Vol",
         "Turnover_Cr",
         "Entry_Trigger",
         "Stop_Loss",
@@ -1352,32 +1423,33 @@ def render_smart_plans(
     aligned_only: bool,
     vwap_only: bool,
     market_mode: str,
+    fii_summary: str,
 ):
     open_slots = count_open_paper_trades()
 
     if check_live:
         market_mode, nifty_ltp, nifty_pct, nifty_src = get_market_bias(sym_map, token)
 
-        # Trade Day / No-Trade Day Banner
+        # Trade Day / No-Trade Day Banner with FII Index Futures Long-Short Ratio
         if open_slots >= MAX_OPEN_TRADES:
             st.warning(
                 f"🟠 **SLOT FULL ({open_slots}/{MAX_OPEN_TRADES} Open) — MANAGE ONLY** | "
-                f"Close an open trade before adding new entries. "
                 + (
-                    f"Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}]"
+                    f"Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
                     if nifty_ltp is not None
                     else ""
                 )
+                + f"{fii_summary}"
             )
         elif market_mode == "BULLISH":
             st.success(
                 f"🟢 **ACTIVE TRADE DAY — BULLISH** | Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Focus: **Buy / Call Setups**"
+                f"{fii_summary} | Slots: **{open_slots}/{MAX_OPEN_TRADES} open**"
             )
         elif market_mode == "BEARISH":
             st.error(
                 f"🔴 **ACTIVE TRADE DAY — BEARISH** | Nifty 50: **{nifty_ltp:,.2f} ({nifty_pct:+.2f}%)** [{nifty_src}] | "
-                f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Focus: **Sell / Put Setups**"
+                f"{fii_summary} | Slots: **{open_slots}/{MAX_OPEN_TRADES} open**"
             )
         else:
             st.warning(
@@ -1387,7 +1459,7 @@ def render_smart_plans(
                     if nifty_ltp is not None
                     else ""
                 )
-                + f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Market lacks clear momentum (±0.25% threshold)."
+                + f"{fii_summary} | Slots: **{open_slots}/{MAX_OPEN_TRADES} open**"
             )
 
         # Sector Rotation Spotlight (scans expanded SECTOR_MAP)
@@ -1404,7 +1476,7 @@ def render_smart_plans(
                     opt_p = f"₹{b['Option_LTP']:,.2f}" if pd.notna(b.get("Option_LTP")) else "—"
                     st.write(
                         f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — {b.get('Setup_Type', '')}\n\n"
-                        f"Option LTP: **{opt_p}** | Lot: **{b.get('Lot_Size', 1)}** | {b.get('VWAP_Status', '—')}"
+                        f"Option LTP: **{opt_p}** | Lot: **{b.get('Lot_Size', 1)}** | RVOL: **{b.get('RVOL', '—')}** | {b.get('VWAP_Status', '—')}"
                     )
                     if st.button(f"📝 Paper BUY {b['Symbol']}", key=f"rot_buy_{b['Symbol']}"):
                         log_paper_trade(b.to_dict(), "BUY", market_mode)
@@ -1418,7 +1490,7 @@ def render_smart_plans(
                     opt_p = f"₹{s['Option_LTP']:,.2f}" if pd.notna(s.get("Option_LTP")) else "—"
                     st.write(
                         f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — {s.get('Setup_Type', '')}\n\n"
-                        f"Option LTP: **{opt_p}** | Lot: **{s.get('Lot_Size', 1)}** | {s.get('VWAP_Status', '—')}"
+                        f"Option LTP: **{opt_p}** | Lot: **{s.get('Lot_Size', 1)}** | RVOL: **{s.get('RVOL', '—')}** | {s.get('VWAP_Status', '—')}"
                     )
                     if st.button(f"📝 Paper SELL {s['Symbol']}", key=f"rot_sell_{s['Symbol']}"):
                         log_paper_trade(s.to_dict(), "SELL", market_mode)
@@ -1430,7 +1502,7 @@ def render_smart_plans(
     buy_pool = clean_df.copy()
 
     if check_live:
-        with st.spinner("Scanning all non-banned F&O stocks with live Upstox quotes, VWAP & volume..."):
+        with st.spinner("Scanning all non-banned F&O stocks with live Upstox quotes, RVOL, VWAP & volume..."):
             top_sell = rank_live_top_3(
                 sell_pool, "SELL", sym_map, lot_map, token, aligned_only, vwap_only
             )
@@ -1457,6 +1529,7 @@ def render_smart_plans(
             "Option_LTP",
             "Option_IV_%",
             "Lot_Size",
+            "RVOL",
             "VWAP_Status",
             "Live_Alignment",
             "Live_Status",
@@ -1514,8 +1587,9 @@ def render_smart_plans(
         show_buy_block(is_primary=False)
 
     st.caption(
-        f"Legend: **✅ EOD + Live** = Strict EOD Buildup + ≥50% Delivery + ≥2% OI  |  "
-        f"**🔁 Live Reversal** = Full-Scan Live Momentum  |  **O≈L / O≈H** = Clean Trend Open  •  "
+        f"Legend: **🔥 ≥2.0x / ⚡ ≥1.5x** = RVOL Volume Shocker  |  "
+        f"**✅ EOD + Live** = Strict EOD Buildup + ≥50% Delivery + ≥2% OI  |  "
+        f"**O≈L / O≈H** = Clean Trend Open  •  "
         f"Updated: **{now_ist().strftime('%I:%M:%S %p IST')}**"
     )
 
@@ -1531,6 +1605,7 @@ def live_smart_plans_fragment(
     aligned_only: bool,
     vwap_only: bool,
     market_mode: str,
+    fii_summary: str,
 ):
     render_smart_plans(
         clean_df,
@@ -1542,6 +1617,7 @@ def live_smart_plans_fragment(
         aligned_only,
         vwap_only,
         market_mode,
+        fii_summary,
     )
 
 
@@ -1732,7 +1808,7 @@ def live_gtt_order_sheet_fragment(
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th, scans all non-banned F&O stocks live with Upstox VWAP + Open≈Low/High + Sector Rotation Spotlight, "
+    "auto-rolls to next month expiry after the 20th, scans all non-banned F&O stocks live with Upstox RVOL (Volume Shockers) + VWAP + Open≈Low/High + FII Index Long-Short Ratio + Sector Rotation Spotlight, "
     "and tracks option-only paper trades with synced Upstox LTP (15s cache), Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits & GTT Quick Copy Cards."
 )
 
@@ -1776,6 +1852,7 @@ with st.spinner("Fetching NSE EOD files & F&O Ban list..."):
         cash_raw = load_sec_bhavdata(req_dt)
         part_oi = load_participant_oi(req_dt)
     ban_symbols = load_ban_list()
+    fii_summary = get_fii_ls_summary(part_oi)
     if UPSTOX_TOKEN:
         sym_map, lot_map = load_upstox_instruments()
     else:
@@ -1874,6 +1951,7 @@ with tab_plans:
                 aligned_only,
                 vwap_only,
                 "SIDEWAYS",
+                fii_summary,
             )
         else:
             render_smart_plans(
@@ -1886,6 +1964,7 @@ with tab_plans:
                 aligned_only,
                 vwap_only,
                 "SIDEWAYS",
+                fii_summary,
             )
 
         st.info(
