@@ -1,4 +1,3 @@
-Here is the complete, updated code for text app.py with the pd.NA → float("nan") and pd.to_numeric(..., errors="coerce").round(2) fix applied inside process_institutional_data (along with the 4-box Upstox GTT Order Sheet, 1.5% Auto-Book Profit, 3:15 PM IST Full Square-Off, and individual manual exit buttons):
 import gzip
 import io
 import json
@@ -2054,4 +2053,3 @@ with tab_news:
             with st.container(border=True):
                 st.markdown(f"**[{art['title']}]({art['link']})**")
                 st.caption(f"{art['source']}  •  {art['published']}")
-
