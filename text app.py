@@ -1578,6 +1578,13 @@ def render_gtt_order_sheet(
         if opt_ltp is None:
             opt_ltp = opt_entry
 
+        # Live Option P&L calculation
+        live_pnl_rs = None
+        live_pnl_pct = None
+        if opt_entry is not None and opt_entry > 0 and opt_ltp is not None:
+            live_pnl_rs = round((opt_ltp - opt_entry) * lot, 2)
+            live_pnl_pct = round(((opt_ltp - opt_entry) / opt_entry) * 100, 2)
+
         # Dynamic delta estimate once spot moves >= 0.5% in favor
         delta_est = default_delta
         if opt_entry is not None and opt_ltp is not None:
@@ -1599,11 +1606,9 @@ def render_gtt_order_sheet(
             opt_sl_trigger = max(0.10, round(opt_entry + sl_dist_spot * delta_est, 2))
             opt_t_auto = max(0.10, round(opt_entry + t_auto_dist_spot * delta_est, 2))
 
-            # Percentage moves on option premium
             sl_pct = round(((opt_sl_trigger - opt_entry) / opt_entry) * 100, 1)
             tgt_pct = round(((opt_t_auto - opt_entry) / opt_entry) * 100, 1)
 
-            # Upstox Trailing SL rule: minimum gap is 10% of |LTP - SL Trigger|
             base_ltp = opt_ltp if opt_ltp is not None else opt_entry
             raw_gap = round((live_spot * (trail_gap_pct / 100.0)) * delta_est, 2)
             min_upstox_gap = round(abs(base_ltp - opt_sl_trigger) * 0.10, 2)
@@ -1628,6 +1633,9 @@ def render_gtt_order_sheet(
                 "Qty (Lot)": lot,
                 "Capital (₹)": capital_rs,
                 "1. Place Order If (Entry)": box1_entry,
+                "Live Opt LTP": opt_ltp,
+                "Live P&L (₹)": live_pnl_rs,
+                "Live P&L (%)": live_pnl_pct,
                 "2. Stop-Loss (Sell)": box2_sl,
                 "3. Trailing SL (Gap)": box3_tsl,
                 "4. Target (Sell)": box4_tgt,
@@ -1638,25 +1646,34 @@ def render_gtt_order_sheet(
         )
 
     df_gtt = pd.DataFrame(sheet_rows)
-    st.dataframe(
-        df_gtt.style.format(
-            {
-                "Qty (Lot)": lambda x: f"{int(x)}",
-                "Capital (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
-                "Est_Risk (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
-                "Est_Reward (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
-                "Est_Delta": lambda x: f"{x:.2f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
+    styled_gtt = df_gtt.style.map(
+        highlight_pnl, subset=["Live P&L (₹)", "Live P&L (%)"]
+    ).format(
+        {
+            "Qty (Lot)": lambda x: f"{int(x)}",
+            "Capital (₹)": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Live Opt LTP": lambda x: f"₹{x:,.2f}" if pd.notna(x) else "—",
+            "Live P&L (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+            "Live P&L (%)": lambda x: f"{x:+.2f}%" if pd.notna(x) else "—",
+            "Est_Risk (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+            "Est_Reward (₹)": lambda x: f"₹{x:+,.2f}" if pd.notna(x) else "—",
+            "Est_Delta": lambda x: f"{x:.2f}",
+        }
     )
+    st.dataframe(styled_gtt, use_container_width=True, hide_index=True)
 
     st.markdown("#### 📌 Quick Copy Cards (Upstox GTT Order Form)")
     for row in sheet_rows:
+        ltp_str = f"₹{row['Live Opt LTP']:,.2f}" if pd.notna(row["Live Opt LTP"]) else "—"
+        pnl_str = (
+            f"₹{row['Live P&L (₹)']:+,.2f} ({row['Live P&L (%)']:+.2f}%)"
+            if pd.notna(row["Live P&L (₹)"])
+            else "—"
+        )
         with st.container(border=True):
             st.markdown(
-                f"**{row['Contract']}** &nbsp;|&nbsp; Qty: **{row['Qty (Lot)']}** &nbsp;|&nbsp; Delta: `{row['Est_Delta']:.2f}`"
+                f"**{row['Contract']}** &nbsp;|&nbsp; Qty: **{row['Qty (Lot)']}** &nbsp;|&nbsp; "
+                f"Live LTP: **{ltp_str}** &nbsp;|&nbsp; Live P&L: **{pnl_str}** &nbsp;|&nbsp; Delta: `{row['Est_Delta']:.2f}`"
             )
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("1. Place Order If (Entry)", row["1. Place Order If (Entry)"])
@@ -1672,8 +1689,25 @@ def render_gtt_order_sheet(
     )
 
     st.caption(
-        "Option levels are delta-based estimates—actual fills can shift slightly with IV and Theta. "
-        "Trailing SL Gap automatically respects Upstox's minimum 10% rule (`0.10 × |LTP - SL Trigger|`)."
+        f"Last updated at: **{now_ist().strftime('%I:%M:%S %p IST')}** | "
+        "Option levels are delta-based estimates—actual fills can shift slightly with IV and Theta."
+    )
+
+
+@st.fragment(run_every=60)
+def live_gtt_order_sheet_fragment(
+    sym_map: dict,
+    token: str,
+    trail_gap_pct: float,
+    profit_target_pct: float,
+    default_delta: float,
+):
+    render_gtt_order_sheet(
+        sym_map,
+        token,
+        trail_gap_pct=trail_gap_pct,
+        profit_target_pct=profit_target_pct,
+        default_delta=default_delta,
     )
 
 
@@ -1972,9 +2006,9 @@ with tab_gtt:
     st.subheader("📋 Ready-to-Copy Upstox GTT Order Sheet")
     st.caption(
         "Matches the exact 4 input boxes on **pro.upstox.com** / Upstox app: "
-        "**Place Order If**, **Stop-Loss**, **Trailing SL**, and **Target**."
+        "**Place Order If**, **Stop-Loss**, **Trailing SL**, and **Target** — with live Option LTP & P&L."
     )
-    g1, g2 = st.columns(2)
+    g1, g2, g3 = st.columns([1.4, 1.4, 1.0])
     with g1:
         default_delta = st.slider(
             "Fallback ATM Option Delta (used before sufficient spot move is observed)",
@@ -1993,14 +2027,29 @@ with tab_gtt:
             step=0.25,
             key="gtt_profit_target_pct",
         )
+    with g3:
+        auto_refresh_gtt = st.toggle(
+            "⏱️ Auto-Refresh (60s)",
+            value=True,
+            key="gtt_auto_refresh",
+        )
 
-    render_gtt_order_sheet(
-        sym_map,
-        UPSTOX_TOKEN,
-        trail_gap_pct=trail_gap_pct,
-        profit_target_pct=gtt_target_pct,
-        default_delta=default_delta,
-    )
+    if auto_refresh_gtt:
+        live_gtt_order_sheet_fragment(
+            sym_map,
+            UPSTOX_TOKEN,
+            trail_gap_pct=trail_gap_pct,
+            profit_target_pct=gtt_target_pct,
+            default_delta=default_delta,
+        )
+    else:
+        render_gtt_order_sheet(
+            sym_map,
+            UPSTOX_TOKEN,
+            trail_gap_pct=trail_gap_pct,
+            profit_target_pct=gtt_target_pct,
+            default_delta=default_delta,
+        )
 
 with tab_scanner:
     if df_full.empty:
