@@ -560,14 +560,22 @@ def get_sector_rotation_picks(
     top_sector, top_pct = sector_scores[0]
     weak_sector, weak_pct = sector_scores[-1]
 
+    # Primary: match EOD institutional buildup
     top_buy_pool = full_clean_df[
         (full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector]))
         & (full_clean_df["Buildup"] == "Long Buildup")
     ]
+    # Fallback: if the sector reversed live today (e.g., red yesterday, green today),
+    # take any non-banned stock from that sector and rank by live move
+    if top_buy_pool.empty:
+        top_buy_pool = full_clean_df[full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector])]
+
     weak_sell_pool = full_clean_df[
         (full_clean_df["Symbol"].isin(SECTOR_MAP[weak_sector]))
         & (full_clean_df["Buildup"] == "Short Buildup")
     ]
+    if weak_sell_pool.empty:
+        weak_sell_pool = full_clean_df[full_clean_df["Symbol"].isin(SECTOR_MAP[weak_sector])]
 
     best_buy = (
         rank_live_top_3(top_buy_pool, "BUY", sym_map, lot_map, token, aligned_only=True).head(1)
