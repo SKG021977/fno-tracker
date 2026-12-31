@@ -29,9 +29,21 @@ SECTOR_MAP = {
     "Metals & Mining": ["TATASTEEL", "VEDL", "HINDALCO", "HINDCOPPER", "JSWSTEEL"],
     "Oil, Gas & Energy": ["IOC", "HPCL", "BPCL", "NTPC", "ONGC", "COALINDIA"],
     "Defense & Infra": ["HAL", "BEL", "LT"],
-    "Banking & Finance": ["HDFCBANK", "ICICIBANK", "AXISBANK", "IDFCFIRSTB"],
-    "IT & Tech": ["TCS", "INFY", "TECHM", "WIPRO"],
-    "Auto": ["ASHOKLEY", "M&M", "EICHERMOT"],
+    "Banking & Finance": [
+        "HDFCBANK",
+        "ICICIBANK",
+        "AXISBANK",
+        "IDFCFIRSTB",
+        "KOTAKBANK",
+        "SBIN",
+        "BAJFINANCE",
+        "SHRIRAMFIN",
+    ],
+    "IT & Tech": ["TCS", "INFY", "TECHM", "WIPRO", "HCLTECH"],
+    "Auto": ["ASHOKLEY", "M&M", "EICHERMOT", "BAJAJ-AUTO", "MARUTI"],
+    "Pharma & Healthcare": ["SUNPHARMA", "CIPLA", "DRREDDY", "APOLLOHOSP", "MAXHEALTH"],
+    "Cement & Materials": ["ULTRACEMCO", "GRASIM", "ASIANPAINT"],
+    "FMCG & Consumer": ["ITC", "HINDUNILVR", "TATACONSUM", "NESTLEIND", "TRENT"],
 }
 
 MAX_OPEN_TRADES = 3
@@ -464,6 +476,17 @@ def enrich_with_live(
     return out
 
 
+def tag_setup_type(row, side: str) -> str:
+    buildup = str(row.get("Buildup", ""))
+    deliv = float(row.get("DELIV_PER", 0) or 0)
+    oi_chg = float(row.get("OI_Chg_%", 0) or 0)
+    if side == "BUY" and buildup == "Long Buildup" and deliv >= 50 and oi_chg >= 2.0:
+        return "✅ EOD + Live"
+    if side == "SELL" and buildup == "Short Buildup" and deliv >= 50 and oi_chg >= 2.0:
+        return "✅ EOD + Live"
+    return "🔁 Live Reversal"
+
+
 def rank_live_top_3(
     pool_df: pd.DataFrame,
     side: str,
@@ -480,7 +503,7 @@ def rank_live_top_3(
     keys = [sym_map.get(s.upper()) for s in df["Symbol"] if sym_map.get(s.upper())]
     batch = fetch_upstox_quotes_batch(tuple(dict.fromkeys(keys)), token) if token else {}
 
-    ltps, pcts, vols, srcs, statuses, aligns = [], [], [], [], [], []
+    ltps, pcts, vols, srcs, statuses, aligns, setups = [], [], [], [], [], [], []
     for _, row in df.iterrows():
         sym = row["Symbol"]
         ikey = sym_map.get(sym.upper())
@@ -498,6 +521,7 @@ def rank_live_top_3(
             get_live_status(ltp, row["Entry_Trigger"], row["Stop_Loss"], row["Target_1"], side)
         )
         aligns.append(get_alignment_tag(pct, side))
+        setups.append(tag_setup_type(row, side))
 
     df["Live_LTP"] = ltps
     df["Live_Chg_%"] = pcts
@@ -505,6 +529,7 @@ def rank_live_top_3(
     df["Feed"] = srcs
     df["Live_Status"] = statuses
     df["Live_Alignment"] = aligns
+    df["Setup_Type"] = setups
 
     if aligned_only:
         if side == "BUY":
@@ -565,8 +590,7 @@ def get_sector_rotation_picks(
         (full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector]))
         & (full_clean_df["Buildup"] == "Long Buildup")
     ]
-    # Fallback: if the sector reversed live today (e.g., red yesterday, green today),
-    # take any non-banned stock from that sector and rank by live move
+    # Fallback: if the sector reversed live today, take any non-banned stock from that sector
     if top_buy_pool.empty:
         top_buy_pool = full_clean_df[full_clean_df["Symbol"].isin(SECTOR_MAP[top_sector])]
 
@@ -1337,7 +1361,7 @@ def render_smart_plans(
                 + f"Slots: **{open_slots}/{MAX_OPEN_TRADES} open** | Market lacks clear momentum (±0.25% threshold)."
             )
 
-        # Sector Rotation Spotlight (always scans all sectors in SECTOR_MAP)
+        # Sector Rotation Spotlight (scans expanded SECTOR_MAP)
         top_sec, weak_sec, rot_buy, rot_sell = get_sector_rotation_picks(
             full_clean_df, sym_map, lot_map, token
         )
@@ -1349,28 +1373,28 @@ def render_smart_plans(
                 if not rot_buy.empty:
                     b = rot_buy.iloc[0]
                     st.write(
-                        f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — "
+                        f"**BUY {b['Symbol']}** (`{b['Suggested_Option']}`) — {b.get('Setup_Type', '')}\n\n"
                         f"LTP ₹{b['Live_LTP']:,.2f} ({b['Live_Chg_%']:+.2f}%) | OI {b['OI_Chg_%']:+.2f}%"
                     )
                     if st.button(f"📝 Paper BUY {b['Symbol']}", key=f"rot_buy_{b['Symbol']}"):
                         log_paper_trade(b.to_dict(), "BUY", market_mode)
                 else:
-                    st.caption("No Long Buildup stock in this sector clears your filters right now.")
+                    st.caption("No stock in this sector clears your filters right now.")
 
             with r_col2:
                 st.error(f"**Weakest Sector:** {weak_sec[0]} ({weak_sec[1]:+.2f}%)")
                 if not rot_sell.empty:
                     s = rot_sell.iloc[0]
                     st.write(
-                        f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — "
+                        f"**SELL {s['Symbol']}** (`{s['Suggested_Option']}`) — {s.get('Setup_Type', '')}\n\n"
                         f"LTP ₹{s['Live_LTP']:,.2f} ({s['Live_Chg_%']:+.2f}%) | OI {s['OI_Chg_%']:+.2f}%"
                     )
                     if st.button(f"📝 Paper SELL {s['Symbol']}", key=f"rot_sell_{s['Symbol']}"):
                         log_paper_trade(s.to_dict(), "SELL", market_mode)
                 else:
-                    st.caption("No Short Buildup stock in this sector clears your filters right now.")
+                    st.caption("No stock in this sector clears your filters right now.")
 
-    def pick_top_pool(buildup_type: str, n: int = 10):
+    def pick_top_pool(buildup_type: str, n: int = 35):
         sub = clean_df[
             (clean_df["Buildup"] == buildup_type)
             & (clean_df["DELIV_PER"] >= 50)
@@ -1382,11 +1406,11 @@ def render_smart_plans(
             sub = clean_df[clean_df["Buildup"] == buildup_type]
         return sub.sort_values(["OI_Chg_%", "DELIV_PER"], ascending=[False, False]).head(n)
 
-    sell_pool = pick_top_pool("Short Buildup", n=10)
-    buy_pool = pick_top_pool("Long Buildup", n=10)
+    sell_pool = pick_top_pool("Short Buildup", n=35)
+    buy_pool = pick_top_pool("Long Buildup", n=35)
 
     if check_live:
-        with st.spinner("Scanning Top 10 institutional pool with live Upstox quotes & volume..."):
+        with st.spinner("Scanning Top 35 institutional pool with live Upstox quotes & volume..."):
             top_sell = rank_live_top_3(sell_pool, "SELL", sym_map, lot_map, token, aligned_only)
             top_buy = rank_live_top_3(buy_pool, "BUY", sym_map, lot_map, token, aligned_only)
     else:
@@ -1408,6 +1432,7 @@ def render_smart_plans(
     if check_live:
         plan_cols = [
             "Symbol",
+            "Setup_Type",
             "Live_LTP",
             "Live_Chg_%",
             "Live_Vol",
@@ -1475,7 +1500,11 @@ def render_smart_plans(
         show_sell_block(is_primary=False)
         show_buy_block(is_primary=False)
 
-    st.caption(f"Plans last updated at: **{now_ist().strftime('%I:%M:%S %p IST')}**")
+    st.caption(
+        f"Legend: **✅ EOD + Live** = Strict EOD Buildup + ≥50% Delivery + ≥2% OI  |  "
+        f"**🔁 Live Reversal** = Live Momentum / Wider Pool  •  "
+        f"Updated: **{now_ist().strftime('%I:%M:%S %p IST')}**"
+    )
 
 
 @st.fragment(run_every=60)
@@ -1649,7 +1678,7 @@ def render_gtt_order_sheet(
 st.title("📊 NSE F&O Institutional Activity & News Tracker")
 st.caption(
     "Uses NSE EOD Bhavcopy + Cash Delivery data, excludes F&O ban stocks, "
-    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 10 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
+    "auto-rolls to next month expiry after the 20th, dynamically re-ranks Top 35 → Live Top 3 + Sector Rotation Spotlight using Upstox price & volume, "
     "and tracks paper trades with Auto-Book Profit (1.5% default), 3:15 PM IST Full Square-Off, Individual Exits, Upstox GTT 4-Box Quick Copy Cards & 60s Auto-Refresh."
 )
 
